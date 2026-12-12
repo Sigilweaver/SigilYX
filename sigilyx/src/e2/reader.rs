@@ -25,16 +25,6 @@ use crate::field::{FieldMeta, FieldType};
 /// multi-gigabyte allocation before the block is actually read.
 const MAX_BLOCK_SIZE: usize = 512 * 1024 * 1024;
 
-/// Maximum number of distinct `(field, byte offset, date state)` nodes an
-/// ambiguous record may visit. Real records need at most a few hundred. The
-/// explicit cap keeps malformed schemas and adversarial prefix sequences from
-/// turning ambiguity recovery into unbounded work.
-const MAX_AMBIGUITY_STATES: usize = 16_384;
-
-/// Recursive ambiguity recovery is needed only for unusual mixed-width
-/// records. Keep its stack depth explicitly bounded.
-const MAX_AMBIGUITY_FIELDS: usize = 256;
-
 /// An E2 YXDB reader.
 ///
 /// Reads E2-format YXDB files (magic "Alteryx e2 Database file"),
@@ -44,8 +34,6 @@ pub struct E2Reader {
     pub header: E2Header,
     pub fields: Vec<FieldMeta>,
     pub meta_xml: String,
-    /// Whether the first Date field in each record has a preceding 0x00 flag byte.
-    has_date_flag: bool,
     /// Blob data from type 0x01 blocks, keyed by file offset.
     /// For 0x11 references (Day12 style): single entry at key 0 with concatenated data.
     /// For 0x12/0x13 references: one entry per blob, keyed by the file offset
@@ -64,12 +52,6 @@ pub struct E2Reader {
     current_spans: Vec<(usize, usize)>,
     /// Index of the next unconsumed span in `current_spans`.
     current_span_idx: usize,
-    /// Whether the date-flag probe has run. It uses the first record of the
-    /// first record block and applies to every record in the file.
-    date_flag_detected: bool,
-    /// Preferred compact integer prefix base for Int32 fields. This is used
-    /// only to break ties: individual records may use either observed form.
-    integer_base: u8,
     /// Number of records successfully emitted so far.
     records_decoded: u64,
     /// Set once the block stream has reached its end sentinel or EOF.
@@ -114,7 +96,6 @@ impl E2Reader {
             header,
             fields,
             meta_xml,
-            has_date_flag: false,
             blob_blocks: std::collections::HashMap::new(),
             last_blob_offset: None,
             allow_unverified: false,
@@ -122,8 +103,6 @@ impl E2Reader {
             current_block: Vec::new(),
             current_spans: Vec::new(),
             current_span_idx: 0,
-            date_flag_detected: false,
-            integer_base: 6,
             records_decoded: 0,
             exhausted: false,
             types_checked: false,
@@ -334,16 +313,6 @@ impl E2Reader {
                 }
                 Some(Block::Record(decompressed)) => {
                     let spans = self.frame_record_spans(&decompressed)?;
-                    if !self.date_flag_detected {
-                        if let Some(&(offset, length)) = spans.first() {
-                            self.detect_date_flag(&decompressed[offset..offset + length]);
-                        }
-                        self.detect_integer_base(&decompressed, &spans);
-                        if let Some(&(offset, length)) = spans.first() {
-                            self.detect_date_flag(&decompressed[offset..offset + length]);
-                        }
-                        self.date_flag_detected = true;
-                    }
                     self.current_block = decompressed;
                     self.current_spans = spans;
                     self.current_span_idx = 0;
@@ -568,100 +537,31 @@ impl E2Reader {
         Ok(records)
     }
 
-    /// Auto-detect the date flag byte by trying both interpretations.
-    ///
-    /// Compares how many bytes each interpretation consumes before encountering
-    /// an error. The interpretation that decodes further is chosen. This is
-    /// robust even when files have undocumented extra fields (e.g., Task1's
-    /// extra Int64) that prevent either interpretation from consuming the
-    /// entire record.
-    fn detect_date_flag(&mut self, record_data: &[u8]) {
-        let has_date = self.fields.iter().any(|f| f.field_type == FieldType::Date);
-        if !has_date {
-            self.has_date_flag = false;
-            return;
-        }
-
-        let without = self.try_decode_consumed(record_data, false, self.integer_base);
-        let with = self.try_decode_consumed(record_data, true, self.integer_base);
-
-        self.has_date_flag = with > without;
-    }
-
-    /// Try decoding a record, returning the total bytes consumed.
-    ///
-    /// On error, returns the offset reached before the error (partial decode).
-    fn try_decode_consumed(
-        &self,
-        record_data: &[u8],
-        has_date_flag: bool,
-        integer_base: u8,
-    ) -> usize {
-        let mut offset = 0;
-        let mut is_first_date = true;
-
-        for field in &self.fields {
-            let is_date = field.field_type == FieldType::Date;
-            match record::decode_field(
-                record_data,
-                offset,
-                field.field_type,
-                is_date && is_first_date,
-                has_date_flag,
-                integer_base,
-            ) {
-                Ok((_, consumed)) => {
-                    offset += consumed;
-                    if is_date {
-                        is_first_date = false;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        offset
-    }
-
-    /// Detect the compact-integer base used by this file. The base-5 AMP
-    /// variant changes every following field boundary, so evaluate a sample
-    /// of complete records rather than trusting a single prefix byte.
-    fn detect_integer_base(&mut self, decompressed: &[u8], spans: &[(usize, usize)]) {
-        if !self.fields.iter().any(|f| f.field_type == FieldType::Int32) {
-            return;
-        }
-
-        let score = |base| {
-            spans
-                .iter()
-                .take(128)
-                .map(|&(offset, length)| {
-                    let record = &decompressed[offset..offset + length];
-                    let consumed = self.try_decode_consumed(record, self.has_date_flag, base);
-                    (consumed == record.len(), consumed)
-                })
-                .fold(
-                    (0usize, 0usize),
-                    |(complete, consumed), (is_complete, bytes)| {
-                        (complete + is_complete as usize, consumed + bytes)
-                    },
-                )
-        };
-
-        let base_six = score(6);
-        let base_five = score(5);
-        if base_five > base_six {
-            self.integer_base = 5;
-        }
-    }
-
     /// Decode all fields from a single record.
     ///
-    /// A record must be consumed exactly. In particular, Int32 prefix 0x09
-    /// can denote either the normal three-byte payload or an observed padded
-    /// four-byte payload. We first use the preferred form, then retry with
-    /// bounded per-field alternatives if that does not frame the record.
+    /// A record must be consumed completely with no trailing bytes.
     fn decode_record(&self, record_data: &[u8]) -> Result<Vec<FieldValue>> {
-        let mut values = self.decode_record_values(record_data)?;
+        let mut offset = 0;
+        let mut values = Vec::with_capacity(self.fields.len());
+
+        for field in &self.fields {
+            let (val, consumed) = record::decode_field_at(record_data, offset, field.field_type)
+                .map_err(|e| {
+                    YxdbError::ConversionError(format!(
+                        "E2 decode error in field '{}' (offset {offset}): {e}",
+                        field.name
+                    ))
+                })?;
+            offset += consumed;
+            values.push(val);
+        }
+
+        if offset != record_data.len() {
+            return Err(YxdbError::ConversionError(format!(
+                "E2 record has {} trailing byte(s) after its declared fields",
+                record_data.len() - offset
+            )));
+        }
 
         // Resolve BlobRef values against stored blob blocks.
         //
@@ -727,243 +627,6 @@ impl E2Reader {
         }
 
         Ok(values)
-    }
-
-    fn decode_record_values(&self, record_data: &[u8]) -> Result<Vec<FieldValue>> {
-        let preferred = self.decode_record_with_base(record_data, self.integer_base);
-        if !self
-            .fields
-            .iter()
-            .any(|field| field.field_type == FieldType::Int32)
-        {
-            return preferred.map(|(values, _)| values);
-        }
-
-        let alternate_base = if self.integer_base == 5 { 6 } else { 5 };
-        let alternate = self.decode_record_with_base(record_data, alternate_base);
-        match (&preferred, &alternate) {
-            // A record needs no mixed-width recovery only when both uniform
-            // bases frame it exactly and neither reaches 0x09. A failed
-            // uniform parse may still have encountered 0x09 before failing,
-            // so accepting its successful counterpart would hide a distinct
-            // exact mixed-width framing.
-            (Ok((values, false)), Ok((alternate_values, false))) if values == alternate_values => {
-                return Ok(values.clone());
-            }
-            (Ok((values, false)), Ok((alternate_values, false))) => {
-                return Err(self.ambiguous_framing_error(values, alternate_values));
-            }
-            _ => {
-                // At least one uniform parse is incomplete or reaches the
-                // observed 0x09 width ambiguity. Search its per-field
-                // alternatives below instead of choosing an exact but
-                // potentially wrong value.
-            }
-        }
-
-        // Search from both uniform bases. A successful base-6 parse can
-        // otherwise hide a base-5 parse that reaches 0x09 and has a distinct
-        // exact mixed-width framing.
-        let mut candidates = self.decode_record_adaptive(record_data, self.integer_base)?;
-        let alternate_candidates = self.decode_record_adaptive(record_data, alternate_base)?;
-        for candidate in alternate_candidates {
-            if !candidates.contains(&candidate) {
-                candidates.push(candidate);
-            }
-        }
-        match candidates.len() {
-            0 => Err(YxdbError::ConversionError(
-                "E2 record does not match its declared schema using any exact Int32 framing".into(),
-            )),
-            1 => Ok(candidates.into_iter().next().unwrap()),
-            _ => Err(self.ambiguous_framing_error(&candidates[0], &candidates[1])),
-        }
-    }
-
-    fn ambiguous_framing_error(&self, first: &[FieldValue], second: &[FieldValue]) -> YxdbError {
-        let differing: Vec<&str> = self
-            .fields
-            .iter()
-            .zip(first.iter().zip(second))
-            .filter_map(|(field, (left, right))| (left != right).then_some(field.name.as_str()))
-            .collect();
-        YxdbError::ConversionError(format!(
-            "E2 record has multiple exact Int32 framings with different values{}",
-            if differing.is_empty() {
-                String::new()
-            } else {
-                format!(" in field(s): {}", differing.join(", "))
-            }
-        ))
-    }
-
-    fn decode_record_with_base(
-        &self,
-        record_data: &[u8],
-        integer_base: u8,
-    ) -> Result<(Vec<FieldValue>, bool)> {
-        let mut offset = 0;
-        let mut values = Vec::with_capacity(self.fields.len());
-        let mut is_first_date = true;
-        let mut saw_ambiguous_int32 = false;
-
-        for field in &self.fields {
-            let is_date = field.field_type == FieldType::Date;
-            saw_ambiguous_int32 |=
-                field.field_type == FieldType::Int32 && record_data.get(offset) == Some(&0x09);
-            let result = record::decode_field(
-                record_data,
-                offset,
-                field.field_type,
-                is_date && is_first_date,
-                self.has_date_flag,
-                integer_base,
-            );
-
-            let (val, consumed) = result.map_err(|e| {
-                YxdbError::ConversionError(format!(
-                    "E2 decode error in field '{}' (offset {offset}): {e}",
-                    field.name
-                ))
-            })?;
-            offset += consumed;
-            values.push(val);
-
-            if is_date {
-                is_first_date = false;
-            }
-        }
-
-        if offset != record_data.len() {
-            return Err(YxdbError::ConversionError(format!(
-                "E2 record has {} trailing byte(s) after its declared fields",
-                record_data.len() - offset
-            )));
-        }
-
-        Ok((values, saw_ambiguous_int32))
-    }
-
-    fn decode_record_adaptive(
-        &self,
-        record_data: &[u8],
-        integer_base: u8,
-    ) -> Result<Vec<Vec<FieldValue>>> {
-        if self.fields.len() > MAX_AMBIGUITY_FIELDS {
-            return Err(YxdbError::ConversionError(format!(
-                "E2 mixed-width Int32 recovery is limited to {MAX_AMBIGUITY_FIELDS} fields \
-                 (record schema has {})",
-                self.fields.len()
-            )));
-        }
-
-        let mut failed_states = std::collections::HashSet::new();
-        let mut states_examined = 0usize;
-        let mut candidates = Vec::with_capacity(2);
-        self.decode_record_adaptive_from(
-            record_data,
-            0,
-            0,
-            true,
-            integer_base,
-            Vec::with_capacity(self.fields.len()),
-            &mut failed_states,
-            &mut states_examined,
-            &mut candidates,
-        )?;
-        Ok(candidates)
-    }
-
-    // Recursive search carries branch-local decoding state and shared search limits.
-    #[allow(clippy::too_many_arguments)]
-    fn decode_record_adaptive_from(
-        &self,
-        record_data: &[u8],
-        field_index: usize,
-        offset: usize,
-        is_first_date: bool,
-        integer_base: u8,
-        values: Vec<FieldValue>,
-        failed_states: &mut std::collections::HashSet<(usize, usize, bool)>,
-        states_examined: &mut usize,
-        candidates: &mut Vec<Vec<FieldValue>>,
-    ) -> Result<bool> {
-        if candidates.len() >= 2 {
-            return Ok(true);
-        }
-        *states_examined += 1;
-        if *states_examined > MAX_AMBIGUITY_STATES {
-            return Err(YxdbError::ConversionError(format!(
-                "E2 Int32 ambiguity search exceeded {MAX_AMBIGUITY_STATES} states"
-            )));
-        }
-
-        if field_index == self.fields.len() {
-            if offset == record_data.len() && !candidates.contains(&values) {
-                candidates.push(values);
-            }
-            return Ok(offset == record_data.len());
-        }
-        if failed_states.contains(&(field_index, offset, is_first_date)) {
-            return Ok(false);
-        }
-
-        let field = &self.fields[field_index];
-        let is_date = field.field_type == FieldType::Date;
-        let bases: &[u8] = if field.field_type == FieldType::Int32
-            && offset < record_data.len()
-            && record_data[offset] == 0x09
-        {
-            if integer_base == 5 {
-                &[5, 6]
-            } else {
-                &[6, 5]
-            }
-        } else {
-            &[integer_base]
-        };
-
-        let mut alternatives = Vec::with_capacity(bases.len());
-        for &base in bases {
-            let Ok((value, consumed)) = record::decode_field(
-                record_data,
-                offset,
-                field.field_type,
-                is_date && is_first_date,
-                self.has_date_flag,
-                base,
-            ) else {
-                continue;
-            };
-            if !alternatives.contains(&(value.clone(), consumed)) {
-                alternatives.push((value, consumed));
-            }
-        }
-
-        let candidates_before = candidates.len();
-        let mut found = false;
-        for (value, consumed) in alternatives {
-            let mut next_values = values.clone();
-            next_values.push(value);
-            found |= self.decode_record_adaptive_from(
-                record_data,
-                field_index + 1,
-                offset + consumed,
-                is_first_date && !is_date,
-                integer_base,
-                next_values,
-                failed_states,
-                states_examined,
-                candidates,
-            )?;
-            if candidates.len() >= 2 {
-                break;
-            }
-        }
-        if candidates.len() == candidates_before && !found {
-            failed_states.insert((field_index, offset, is_first_date));
-        }
-        Ok(found)
     }
 }
 
@@ -1162,25 +825,20 @@ mod tests {
 
     // -- Synthetic E2 files --
 
-    /// Encode an `Int32` field value in the compact integer encoding
-    /// (`base + value_byte_count`, then that many little-endian value bytes).
+    /// Encode an `Int32` field value using E2 compact integer widths
+    /// (`0x06` = 0, `0x07` = u8, `0x08` = i16 LE, `0x09` = i32 LE).
     fn enc_i32(v: i32) -> Vec<u8> {
-        enc_i32_with_base(v, 6)
-    }
-
-    fn enc_i32_with_base(v: i32, base: u8) -> Vec<u8> {
         if v == 0 {
-            return vec![base];
-        }
-        let le = v.to_le_bytes();
-        let n = if v < 0 {
-            4
+            vec![0x06]
+        } else if (1..=255).contains(&v) {
+            vec![0x07, v as u8]
+        } else if (i16::MIN as i32..=i16::MAX as i32).contains(&v) {
+            let le = (v as i16).to_le_bytes();
+            vec![0x08, le[0], le[1]]
         } else {
-            4 - le.iter().rev().take_while(|b| **b == 0).count()
-        };
-        let mut out = vec![base + n as u8];
-        out.extend_from_slice(&le[..n]);
-        out
+            let le = v.to_le_bytes();
+            vec![0x09, le[0], le[1], le[2], le[3]]
+        }
     }
 
     /// Encode a short `V_String` field value (`0x80 | len`, then the bytes).
@@ -1348,10 +1006,10 @@ mod tests {
     }
 
     #[test]
-    fn detects_base_five_in_mixed_type_records() {
+    fn decodes_four_byte_int32_in_mixed_type_records() {
         let records = vec![
-            [enc_i32_with_base(123_456, 5), enc_str("one")].concat(),
-            [enc_i32_with_base(654_321, 5), enc_str("two")].concat(),
+            [enc_i32(123_456), enc_str("one")].concat(),
+            [enc_i32(654_321), enc_str("two")].concat(),
         ];
         let file = write_e2_file(TWO_COL_XML, &[records]);
 
@@ -1374,9 +1032,7 @@ mod tests {
     #[test]
     fn decodes_mixed_int32_widths_within_one_record() {
         let xml = r#"<RecordInfo><Field name="annual" type="Int32" size="4" /><Field name="weekly" type="Int32" size="4" /></RecordInfo>"#;
-        // 0x09 has an observed padded four-byte form for 1,560,000, while
-        // the next value uses the normal base-6 two-byte form for 30,000.
-        // A file-wide base cannot decode this framed record correctly.
+        // 0x09 is 4-byte signed (1,560,000), 0x08 is 2-byte signed (30,000).
         let file = write_e2_file(
             xml,
             &[vec![vec![0x09, 0xC0, 0xCD, 0x17, 0x00, 0x08, 0x30, 0x75]]],
@@ -1392,7 +1048,7 @@ mod tests {
                 .unwrap()
                 .i32()
                 .unwrap()
-                .into_no_null_iter()
+                .no_null_iter()
                 .collect::<Vec<_>>(),
             vec![1_560_000]
         );
@@ -1401,96 +1057,195 @@ mod tests {
                 .unwrap()
                 .i32()
                 .unwrap()
-                .into_no_null_iter()
+                .no_null_iter()
                 .collect::<Vec<_>>(),
             vec![30_000]
         );
     }
 
     #[test]
-    fn rejects_value_distinct_exact_int32_framings() {
-        let xml = r#"<RecordInfo><Field name="first" type="Int32" size="4" /><Field name="second" type="Int32" size="4" /></RecordInfo>"#;
-        // Under base 6, the first 0x09 takes three payload bytes and the 0x08
-        // at byte 4 starts the second field. Under base 5, it takes four and
-        // the 0x07 at byte 5 starts the second field. Both parses consume all
-        // seven bytes, but they produce different integer pairs.
-        let file = write_e2_file(xml, &[vec![vec![0x09, 1, 2, 3, 0x08, 0x07, 4]]]);
+    fn decodes_negative_two_byte_and_four_byte_integers() {
+        let xml = r#"<RecordInfo><Field name="i32_neg2" type="Int32" size="4" /><Field name="i64_neg2" type="Int64" size="8" /><Field name="i64_pos4" type="Int64" size="8" /><Field name="i32_neg4" type="Int32" size="4" /></RecordInfo>"#;
+        let neg4 = (-50_000i32).to_le_bytes();
+        let rec = vec![
+            0x08, 0xCA, 0xFF, // -54 in 2 bytes
+            0x08, 0xCA, 0xFF, // -54 in 2 bytes
+            0x09, 0x1C, 0xDC, 0x00, 0x00, // 56,348 in 4 bytes (too large for signed i16)
+            0x09, neg4[0], neg4[1], neg4[2], neg4[3], // -50,000 in 4 bytes
+        ];
+        let file = write_e2_file(xml, &[vec![rec]]);
 
-        let err = E2Reader::open(file.path())
+        let df = E2Reader::open(file.path())
             .unwrap()
             .into_dataframe()
-            .unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("multiple exact Int32 framings"), "{msg}");
-        assert!(msg.contains("first"), "{msg}");
-        assert!(msg.contains("second"), "{msg}");
+            .unwrap();
+
+        assert_eq!(
+            df.column("i32_neg2")
+                .unwrap()
+                .i32()
+                .unwrap()
+                .no_null_iter()
+                .collect::<Vec<_>>(),
+            vec![-54]
+        );
+        assert_eq!(
+            df.column("i64_neg2")
+                .unwrap()
+                .i64()
+                .unwrap()
+                .no_null_iter()
+                .collect::<Vec<_>>(),
+            vec![-54]
+        );
+        assert_eq!(
+            df.column("i64_pos4")
+                .unwrap()
+                .i64()
+                .unwrap()
+                .no_null_iter()
+                .collect::<Vec<_>>(),
+            vec![56_348]
+        );
+        assert_eq!(
+            df.column("i32_neg4")
+                .unwrap()
+                .i32()
+                .unwrap()
+                .no_null_iter()
+                .collect::<Vec<_>>(),
+            vec![-50_000]
+        );
     }
 
     #[test]
-    fn rejects_0x09_alternative_after_uniform_parse_succeeds() {
-        let xml = r#"<RecordInfo><Field name="first" type="Int32" size="4" /><Field name="second" type="Int32" size="4" /><Field name="text" type="V_String" size="64" /></RecordInfo>"#;
-        // Base 6 has an exact parse with no 0x09 field prefix:
-        //   0x08 [01 02], 0x08 [09 03], 0x85 [04 05 82 0A 0B].
-        // Base 5 also frames exactly, reaching 0x09 at the second Int32:
-        //   0x08 [01 02 08], 0x09 [03 85 04 05], 0x82 [0A 0B].
-        // The successful uniform base-6 parse must not hide this distinct
-        // observed 0x09 alternative.
+    fn decodes_unsigned_one_byte_integers_above_127() {
+        let xml = r#"<RecordInfo><Field name="b" type="Byte" size="1" /><Field name="i16" type="Int16" size="2" /><Field name="i32" type="Int32" size="4" /><Field name="i64" type="Int64" size="8" /></RecordInfo>"#;
+        let file = write_e2_file(
+            xml,
+            &[vec![vec![0x07, 200, 0x07, 200, 0x07, 255, 0x07, 255]]],
+        );
+
+        let df = E2Reader::open(file.path())
+            .unwrap()
+            .into_dataframe()
+            .unwrap();
+
+        assert_eq!(
+            df.column("b")
+                .unwrap()
+                .i16()
+                .unwrap()
+                .no_null_iter()
+                .collect::<Vec<_>>(),
+            vec![200]
+        );
+        assert_eq!(
+            df.column("i16")
+                .unwrap()
+                .i16()
+                .unwrap()
+                .no_null_iter()
+                .collect::<Vec<_>>(),
+            vec![200]
+        );
+        assert_eq!(
+            df.column("i32")
+                .unwrap()
+                .i32()
+                .unwrap()
+                .no_null_iter()
+                .collect::<Vec<_>>(),
+            vec![255]
+        );
+        assert_eq!(
+            df.column("i64")
+                .unwrap()
+                .i64()
+                .unwrap()
+                .no_null_iter()
+                .collect::<Vec<_>>(),
+            vec![255]
+        );
+    }
+
+    #[test]
+    fn decodes_int32_before_date_without_date_flag() {
+        let xml = r#"<RecordInfo><Field name="id" type="Int32" size="4" /><Field name="d" type="Date" size="10" /></RecordInfo>"#;
+        // 4-byte Int32 ending with 0x00 high byte followed directly by Date 2016-09-05.
         let file = write_e2_file(
             xml,
             &[vec![vec![
-                0x08, 0x01, 0x02, 0x08, 0x09, 0x03, 0x85, 0x04, 0x05, 0x82, 0x0A, 0x0B,
+                0x09, 0x41, 0x9A, 0x01, 0x00, 0x0D, 0x7A, 0xA6, 0x00,
             ]]],
         );
 
-        let err = E2Reader::open(file.path())
+        let df = E2Reader::open(file.path())
             .unwrap()
             .into_dataframe()
-            .unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("multiple exact Int32 framings"), "{msg}");
-        assert!(msg.contains("first"), "{msg}");
-        assert!(msg.contains("second"), "{msg}");
-        assert!(msg.contains("text"), "{msg}");
-    }
+            .unwrap();
 
-    #[test]
-    fn rejects_mixed_framing_after_alternate_uniform_parse_fails() {
-        let xml = r#"<RecordInfo><Field name="first" type="Int32" size="4" /><Field name="second" type="Int32" size="4" /><Field name="third" type="Int32" size="4" /></RecordInfo>"#;
-        // Base 6 has an exact uniform parse with no 0x09 field prefix.
-        // Base 5 reaches 0x09 at the second field but fails uniformly. Its
-        // base-6 0x09 alternative followed by a base-5 third field is also
-        // exact, with different values, so the record is ambiguous.
-        let file = write_e2_file(
-            xml,
-            &[vec![vec![0x07, 0x01, 0x08, 0x09, 0x02, 0x08, 0x03, 0x05]]],
+        assert_eq!(
+            df.column("id")
+                .unwrap()
+                .i32()
+                .unwrap()
+                .no_null_iter()
+                .collect::<Vec<_>>(),
+            vec![105_025]
         );
-
-        let err = E2Reader::open(file.path())
-            .unwrap()
-            .into_dataframe()
-            .unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("multiple exact Int32 framings"), "{msg}");
-        assert!(msg.contains("first"), "{msg}");
-        assert!(msg.contains("second"), "{msg}");
-        assert!(msg.contains("third"), "{msg}");
+        assert_eq!(
+            df.column("d")
+                .unwrap()
+                .str()
+                .unwrap()
+                .no_null_iter()
+                .collect::<Vec<_>>(),
+            vec!["2016-09-05"]
+        );
     }
 
     #[test]
-    fn rejects_value_distinct_uniform_int32_framings() {
-        let xml = r#"<RecordInfo><Field name="number" type="Int32" size="4" /><Field name="text" type="V_String" size="64" /></RecordInfo>"#;
-        // Both base-6 and base-5 parses consume the whole record without
-        // reaching 0x09, but their Int32 and string boundaries differ.
-        let file = write_e2_file(xml, &[vec![vec![0x07, 0x01, 0x82, 0x81, b'B']]]);
+    fn decodes_float_zero_prefix() {
+        let xml = r#"<RecordInfo><Field name="zero" type="Float" size="4" /><Field name="val" type="Float" size="4" /></RecordInfo>"#;
+        let mut rec = vec![0x06, 0x0B];
+        rec.extend_from_slice(&1.5f32.to_le_bytes());
+        let file = write_e2_file(xml, &[vec![rec]]);
 
+        let df = E2Reader::open(file.path())
+            .unwrap()
+            .into_dataframe()
+            .unwrap();
+
+        assert_eq!(
+            df.column("zero")
+                .unwrap()
+                .f32()
+                .unwrap()
+                .no_null_iter()
+                .collect::<Vec<_>>(),
+            vec![0.0]
+        );
+        assert_eq!(
+            df.column("val")
+                .unwrap()
+                .f32()
+                .unwrap()
+                .no_null_iter()
+                .collect::<Vec<_>>(),
+            vec![1.5]
+        );
+    }
+
+    #[test]
+    fn rejects_trailing_bytes_in_record() {
+        let file = write_e2_file(ONE_INT_XML, &[vec![vec![0x07, 42, 0x00]]]);
         let err = E2Reader::open(file.path())
             .unwrap()
             .into_dataframe()
             .unwrap_err();
         let msg = format!("{err}");
-        assert!(msg.contains("multiple exact Int32 framings"), "{msg}");
-        assert!(msg.contains("number"), "{msg}");
-        assert!(msg.contains("text"), "{msg}");
+        assert!(msg.contains("trailing byte"), "{msg}");
     }
 
     #[test]

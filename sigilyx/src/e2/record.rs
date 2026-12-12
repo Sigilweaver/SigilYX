@@ -1,7 +1,8 @@
 //! E2 compact record field decoding.
 //!
 //! E2 uses variable-length, compact encoding for all field types:
-//! - Integers use a prefix byte P where (P − base) value bytes follow in LE
+//! - Integers use a width prefix byte (`0x06` = 0, `0x07` = 1-byte unsigned,
+//!   `0x08` = 2-byte signed LE, `0x09` = 4-byte signed LE, `0x0A` = 8-byte signed LE)
 //! - Strings are length-prefixed UTF-8
 //! - Dates/times are encoded as integer serials
 //!
@@ -73,21 +74,21 @@ const OLE_EPOCH_OFFSET: i64 = 25569; // days from 1899-12-30 to 1970-01-01
 ///
 /// Returns `Ok((value, bytes_consumed))` or an error if the data is malformed.
 ///
-/// `has_date_flag` should be `true` if a 0x00 flag byte is expected before the
-/// first Date field in the record.
+/// `is_first_date_field`, `has_date_flag`, and `_integer_base` are retained
+/// for API compatibility; E2 integer prefixes directly encode payload width
+/// and records do not require a separate date flag probe.
 pub fn decode_field(
     data: &[u8],
     offset: usize,
     field_type: FieldType,
     is_first_date_field: bool,
     has_date_flag: bool,
-    integer_base: u8,
+    _integer_base: u8,
 ) -> Result<(FieldValue, usize), DecodeError> {
     if offset >= data.len() {
         return Err(DecodeError::UnexpectedEof);
     }
 
-    // Handle the date flag byte: 0x00 before first Date field in some files
     let mut pos = offset;
     if is_first_date_field && has_date_flag {
         if data[pos] != 0x00 {
@@ -99,16 +100,29 @@ pub fn decode_field(
         }
     }
 
-    let _prefix = data[pos];
+    decode_field_at(data, pos, field_type).map(|(val, consumed)| (val, (pos - offset) + consumed))
+}
+
+/// Decode a single field from E2 record data starting at `offset`.
+///
+/// Returns `Ok((value, bytes_consumed))`.
+pub(crate) fn decode_field_at(
+    data: &[u8],
+    offset: usize,
+    field_type: FieldType,
+) -> Result<(FieldValue, usize), DecodeError> {
+    if offset >= data.len() {
+        return Err(DecodeError::UnexpectedEof);
+    }
+
+    let pos = offset;
 
     match field_type {
         FieldType::Bool => decode_bool(data, pos),
-        FieldType::Byte => decode_compact_int(data, pos, 6, NULL_BYTE, IntTarget::Byte),
-        FieldType::Int16 => decode_compact_int(data, pos, 6, NULL_INT16, IntTarget::Int16),
-        FieldType::Int32 => {
-            decode_compact_int(data, pos, integer_base, NULL_INT32, IntTarget::Int32)
-        }
-        FieldType::Int64 => decode_compact_int(data, pos, 6, NULL_INT64, IntTarget::Int64),
+        FieldType::Byte => decode_compact_int(data, pos, NULL_BYTE, IntTarget::Byte),
+        FieldType::Int16 => decode_compact_int(data, pos, NULL_INT16, IntTarget::Int16),
+        FieldType::Int32 => decode_compact_int(data, pos, NULL_INT32, IntTarget::Int32),
+        FieldType::Int64 => decode_compact_int(data, pos, NULL_INT64, IntTarget::Int64),
         FieldType::Float => decode_float(data, pos),
         FieldType::Double => decode_double(data, pos),
         FieldType::VString | FieldType::VWString => {
@@ -174,6 +188,7 @@ impl std::fmt::Display for DecodeError {
 }
 
 /// Target integer type for compact int decoding.
+#[derive(Clone, Copy)]
 enum IntTarget {
     Byte,
     Int16,
@@ -182,12 +197,21 @@ enum IntTarget {
 }
 
 impl IntTarget {
-    fn byte_width(&self) -> usize {
+    fn byte_width(self) -> usize {
         match self {
             Self::Byte => 1,
             Self::Int16 => 2,
             Self::Int32 => 4,
             Self::Int64 => 8,
+        }
+    }
+
+    fn field_type(self) -> FieldType {
+        match self {
+            Self::Byte => FieldType::Byte,
+            Self::Int16 => FieldType::Int16,
+            Self::Int32 => FieldType::Int32,
+            Self::Int64 => FieldType::Int64,
         }
     }
 }
@@ -205,11 +229,17 @@ fn decode_bool(data: &[u8], pos: usize) -> Result<(FieldValue, usize), DecodeErr
 }
 
 // -- Compact Integer --
+//
+// Prefix bytes encode payload width and signedness directly:
+//   0x06 -> 0 (0 payload bytes)
+//   0x07 -> 1 byte, unsigned (0..=255)
+//   0x08 -> 2 bytes, signed little-endian (sign-extended)
+//   0x09 -> 4 bytes, signed little-endian (sign-extended)
+//   0x0A -> 8 bytes, signed little-endian
 
 fn decode_compact_int(
     data: &[u8],
     pos: usize,
-    base: u8,
     null_byte: u8,
     target: IntTarget,
 ) -> Result<(FieldValue, usize), DecodeError> {
@@ -217,44 +247,27 @@ fn decode_compact_int(
 
     // Type-specific null byte
     if prefix == null_byte {
-        return Ok((int_null(&target), pos + 1));
+        return Ok((int_null(target), pos + 1));
     }
 
-    // Only the type-specific null marker is valid below the base. Treating
-    // every low prefix as null can manufacture an alternate record framing.
-    if prefix < base {
-        return Err(DecodeError::InvalidPrefix(
-            prefix,
-            match target {
-                IntTarget::Byte => FieldType::Byte,
-                IntTarget::Int16 => FieldType::Int16,
-                IntTarget::Int32 => FieldType::Int32,
-                IntTarget::Int64 => FieldType::Int64,
-            },
-        ));
-    }
+    let n_bytes = match prefix {
+        0x06 => 0,
+        0x07 => 1,
+        0x08 => 2,
+        0x09 => 4,
+        0x0A => 8,
+        _ => return Err(DecodeError::InvalidPrefix(prefix, target.field_type())),
+    };
 
-    let n_bytes = (prefix - base) as usize;
-
-    // A prefix that declares more bytes than the destination integer can
-    // hold is not a wider spelling of the same value. Accepting it would
-    // consume bytes belonging to the next field and silently truncate the
-    // integer, which can make an incorrectly framed record appear valid.
+    // Reject prefixes wider than the destination integer type so malformed
+    // records cannot consume bytes belonging to the next field.
     if n_bytes > target.byte_width() {
-        return Err(DecodeError::InvalidPrefix(
-            prefix,
-            match target {
-                IntTarget::Byte => FieldType::Byte,
-                IntTarget::Int16 => FieldType::Int16,
-                IntTarget::Int32 => FieldType::Int32,
-                IntTarget::Int64 => FieldType::Int64,
-            },
-        ));
+        return Err(DecodeError::InvalidPrefix(prefix, target.field_type()));
     }
 
-    // Zero (prefix == base, 0 value bytes)
+    // Zero (0x06, 0 payload bytes)
     if n_bytes == 0 {
-        return Ok((int_zero(&target), pos + 1));
+        return Ok((int_zero(target), pos + 1));
     }
 
     let end = pos + 1 + n_bytes;
@@ -262,36 +275,47 @@ fn decode_compact_int(
         return Err(DecodeError::UnexpectedEof);
     }
 
-    // Read value bytes (LE, zero-padded to target size)
     let val_bytes = &data[pos + 1..end];
+    let v: i64 = match n_bytes {
+        1 => val_bytes[0] as i64,
+        2 => i16::from_le_bytes([val_bytes[0], val_bytes[1]]) as i64,
+        4 => i32::from_le_bytes([val_bytes[0], val_bytes[1], val_bytes[2], val_bytes[3]]) as i64,
+        8 => i64::from_le_bytes([
+            val_bytes[0],
+            val_bytes[1],
+            val_bytes[2],
+            val_bytes[3],
+            val_bytes[4],
+            val_bytes[5],
+            val_bytes[6],
+            val_bytes[7],
+        ]),
+        _ => unreachable!(),
+    };
 
-    match target {
+    let field_val = match target {
         IntTarget::Byte => {
-            let v = val_bytes[0];
-            Ok((FieldValue::Byte(Some(v)), end))
+            let b =
+                u8::try_from(v).map_err(|_| DecodeError::InvalidPrefix(prefix, FieldType::Byte))?;
+            FieldValue::Byte(Some(b))
         }
         IntTarget::Int16 => {
-            let mut buf = [0u8; 2];
-            buf[..n_bytes].copy_from_slice(val_bytes);
-            let v = i16::from_le_bytes(buf);
-            Ok((FieldValue::Int16(Some(v)), end))
+            let i = i16::try_from(v)
+                .map_err(|_| DecodeError::InvalidPrefix(prefix, FieldType::Int16))?;
+            FieldValue::Int16(Some(i))
         }
         IntTarget::Int32 => {
-            let mut buf = [0u8; 4];
-            buf[..n_bytes].copy_from_slice(val_bytes);
-            let v = i32::from_le_bytes(buf);
-            Ok((FieldValue::Int32(Some(v)), end))
+            let i = i32::try_from(v)
+                .map_err(|_| DecodeError::InvalidPrefix(prefix, FieldType::Int32))?;
+            FieldValue::Int32(Some(i))
         }
-        IntTarget::Int64 => {
-            let mut buf = [0u8; 8];
-            buf[..n_bytes].copy_from_slice(val_bytes);
-            let v = i64::from_le_bytes(buf);
-            Ok((FieldValue::Int64(Some(v)), end))
-        }
-    }
+        IntTarget::Int64 => FieldValue::Int64(Some(v)),
+    };
+
+    Ok((field_val, end))
 }
 
-fn int_null(target: &IntTarget) -> FieldValue {
+fn int_null(target: IntTarget) -> FieldValue {
     match target {
         IntTarget::Byte => FieldValue::Byte(None),
         IntTarget::Int16 => FieldValue::Int16(None),
@@ -300,7 +324,7 @@ fn int_null(target: &IntTarget) -> FieldValue {
     }
 }
 
-fn int_zero(target: &IntTarget) -> FieldValue {
+fn int_zero(target: IntTarget) -> FieldValue {
     match target {
         IntTarget::Byte => FieldValue::Byte(Some(0)),
         IntTarget::Int16 => FieldValue::Int16(Some(0)),
@@ -314,34 +338,20 @@ fn int_zero(target: &IntTarget) -> FieldValue {
 fn decode_float(data: &[u8], pos: usize) -> Result<(FieldValue, usize), DecodeError> {
     let prefix = data[pos];
 
-    // Type-specific null
-    if prefix == NULL_FLOAT {
-        return Ok((FieldValue::Float(None), pos + 1));
+    match prefix {
+        NULL_FLOAT => Ok((FieldValue::Float(None), pos + 1)),
+        0x06 => Ok((FieldValue::Float(Some(0.0)), pos + 1)),
+        0x0B => {
+            let end = pos + 5;
+            if end > data.len() {
+                return Err(DecodeError::UnexpectedEof);
+            }
+            let v =
+                f32::from_le_bytes([data[pos + 1], data[pos + 2], data[pos + 3], data[pos + 4]]);
+            Ok((FieldValue::Float(Some(v)), end))
+        }
+        _ => Err(DecodeError::InvalidPrefix(prefix, FieldType::Float)),
     }
-
-    // Other below-base prefixes are malformed, not alternative nulls.
-    if prefix < 0x07 {
-        return Err(DecodeError::InvalidPrefix(prefix, FieldType::Float));
-    }
-
-    // Base prefix = zero
-    if prefix == 0x07 {
-        return Ok((FieldValue::Float(Some(0.0)), pos + 1));
-    }
-
-    let n_bytes = (prefix - 0x07) as usize;
-    if n_bytes > 4 {
-        return Err(DecodeError::InvalidPrefix(prefix, FieldType::Float));
-    }
-    let end = pos + 1 + n_bytes;
-    if end > data.len() {
-        return Err(DecodeError::UnexpectedEof);
-    }
-
-    let mut buf = [0u8; 4];
-    buf[..n_bytes].copy_from_slice(&data[pos + 1..pos + 1 + n_bytes]);
-    let v = f32::from_le_bytes(buf);
-    Ok((FieldValue::Float(Some(v)), end))
 }
 
 // -- Double --
@@ -812,66 +822,161 @@ mod tests {
 
     #[test]
     fn decode_int32_zero() {
-        // prefix 0x06 = base, 0 value bytes → value = 0
+        // prefix 0x06 = zero, 0 value bytes
         assert_eq!(
-            decode_compact_int(&[0x06], 0, 6, NULL_INT32, IntTarget::Int32).unwrap(),
+            decode_compact_int(&[0x06], 0, NULL_INT32, IntTarget::Int32).unwrap(),
             (FieldValue::Int32(Some(0)), 1)
         );
     }
 
     #[test]
-    fn decode_int32_one_byte() {
-        // prefix 0x07 = 1 byte, value = 42
+    fn decode_int_one_byte_unsigned() {
+        // prefix 0x07 = 1 byte unsigned (0..=255) across all integer types
         assert_eq!(
-            decode_compact_int(&[0x07, 42], 0, 6, NULL_INT32, IntTarget::Int32).unwrap(),
+            decode_compact_int(&[0x07, 42], 0, NULL_INT32, IntTarget::Int32).unwrap(),
             (FieldValue::Int32(Some(42)), 2)
         );
-    }
-
-    #[test]
-    fn decode_int32_two_bytes() {
-        // prefix 0x08 = 2 bytes, value = 9999 = 0x270F
         assert_eq!(
-            decode_compact_int(&[0x08, 0x0F, 0x27], 0, 6, NULL_INT32, IntTarget::Int32).unwrap(),
-            (FieldValue::Int32(Some(9999)), 3)
+            decode_compact_int(&[0x07, 200], 0, NULL_BYTE, IntTarget::Byte).unwrap(),
+            (FieldValue::Byte(Some(200)), 2)
+        );
+        assert_eq!(
+            decode_compact_int(&[0x07, 255], 0, NULL_INT16, IntTarget::Int16).unwrap(),
+            (FieldValue::Int16(Some(255)), 2)
+        );
+        assert_eq!(
+            decode_compact_int(&[0x07, 200], 0, NULL_INT32, IntTarget::Int32).unwrap(),
+            (FieldValue::Int32(Some(200)), 2)
+        );
+        assert_eq!(
+            decode_compact_int(&[0x07, 255], 0, NULL_INT64, IntTarget::Int64).unwrap(),
+            (FieldValue::Int64(Some(255)), 2)
         );
     }
 
     #[test]
-    fn decode_int32_rejects_non_null_prefix_below_base() {
+    fn decode_int_two_bytes_signed() {
+        // prefix 0x08 = 2 bytes signed LE, sign-extended
+        assert_eq!(
+            decode_compact_int(&[0x08, 0x0F, 0x27], 0, NULL_INT32, IntTarget::Int32).unwrap(),
+            (FieldValue::Int32(Some(9999)), 3)
+        );
+        assert_eq!(
+            decode_compact_int(&[0x08, 0xCA, 0xFF], 0, NULL_INT16, IntTarget::Int16).unwrap(),
+            (FieldValue::Int16(Some(-54)), 3)
+        );
+        assert_eq!(
+            decode_compact_int(&[0x08, 0xCA, 0xFF], 0, NULL_INT32, IntTarget::Int32).unwrap(),
+            (FieldValue::Int32(Some(-54)), 3)
+        );
+        assert_eq!(
+            decode_compact_int(&[0x08, 0xCA, 0xFF], 0, NULL_INT64, IntTarget::Int64).unwrap(),
+            (FieldValue::Int64(Some(-54)), 3)
+        );
+        assert_eq!(
+            decode_compact_int(&[0x08, 0x00, 0x80], 0, NULL_INT64, IntTarget::Int64).unwrap(),
+            (FieldValue::Int64(Some(-32768)), 3)
+        );
+    }
+
+    #[test]
+    fn decode_int_four_and_eight_bytes_signed() {
+        // prefix 0x09 = 4 bytes signed LE (e.g. 56,348 = 0x0000DC1C; -50,000 = 0xFFFF3CB0)
+        assert_eq!(
+            decode_compact_int(
+                &[0x09, 0x1C, 0xDC, 0x00, 0x00],
+                0,
+                NULL_INT32,
+                IntTarget::Int32,
+            )
+            .unwrap(),
+            (FieldValue::Int32(Some(56_348)), 5)
+        );
+        assert_eq!(
+            decode_compact_int(
+                &[0x09, 0x1C, 0xDC, 0x00, 0x00],
+                0,
+                NULL_INT64,
+                IntTarget::Int64,
+            )
+            .unwrap(),
+            (FieldValue::Int64(Some(56_348)), 5)
+        );
+        let neg4 = (-50_000i32).to_le_bytes();
+        let data4 = [0x09, neg4[0], neg4[1], neg4[2], neg4[3]];
+        assert_eq!(
+            decode_compact_int(&data4, 0, NULL_INT32, IntTarget::Int32).unwrap(),
+            (FieldValue::Int32(Some(-50_000)), 5)
+        );
+        assert_eq!(
+            decode_compact_int(&data4, 0, NULL_INT64, IntTarget::Int64).unwrap(),
+            (FieldValue::Int64(Some(-50_000)), 5)
+        );
+
+        // prefix 0x0A = 8 bytes signed LE (Int64 only)
+        let neg8 = (-10_000_000_000i64).to_le_bytes();
+        let mut data8 = vec![0x0A];
+        data8.extend_from_slice(&neg8);
+        assert_eq!(
+            decode_compact_int(&data8, 0, NULL_INT64, IntTarget::Int64).unwrap(),
+            (FieldValue::Int64(Some(-10_000_000_000)), 9)
+        );
+    }
+
+    #[test]
+    fn decode_int32_rejects_non_null_prefix_below_zero_tag() {
         assert!(matches!(
-            decode_compact_int(&[0x05], 0, 6, NULL_INT32, IntTarget::Int32),
+            decode_compact_int(&[0x05], 0, NULL_INT32, IntTarget::Int32),
             Err(DecodeError::InvalidPrefix(0x05, FieldType::Int32))
         ));
         assert!(matches!(
-            decode_compact_int(&[0x04], 0, 5, NULL_INT32, IntTarget::Int32),
-            Err(DecodeError::InvalidPrefix(0x04, FieldType::Int32))
+            decode_compact_int(&[0x00], 0, NULL_INT32, IntTarget::Int32),
+            Err(DecodeError::InvalidPrefix(0x00, FieldType::Int32))
         ));
     }
 
     #[test]
     fn decode_int32_null_type_specific() {
         assert_eq!(
-            decode_compact_int(&[NULL_INT32], 0, 6, NULL_INT32, IntTarget::Int32).unwrap(),
+            decode_compact_int(&[NULL_INT32], 0, NULL_INT32, IntTarget::Int32).unwrap(),
             (FieldValue::Int32(None), 1)
         );
     }
 
     #[test]
-    fn decode_int32_rejects_payload_wider_than_type() {
-        let err = decode_compact_int(&[0x0B, 1, 2, 3, 4, 5], 0, 6, NULL_INT32, IntTarget::Int32)
-            .unwrap_err();
+    fn decode_int_rejects_payload_wider_than_type() {
         assert!(matches!(
-            err,
-            DecodeError::InvalidPrefix(0x0B, FieldType::Int32)
+            decode_compact_int(&[0x08, 1, 0], 0, NULL_BYTE, IntTarget::Byte),
+            Err(DecodeError::InvalidPrefix(0x08, FieldType::Byte))
+        ));
+        assert!(matches!(
+            decode_compact_int(&[0x09, 1, 0, 0, 0], 0, NULL_INT16, IntTarget::Int16),
+            Err(DecodeError::InvalidPrefix(0x09, FieldType::Int16))
+        ));
+        assert!(matches!(
+            decode_compact_int(
+                &[0x0A, 1, 0, 0, 0, 0, 0, 0, 0],
+                0,
+                NULL_INT32,
+                IntTarget::Int32,
+            ),
+            Err(DecodeError::InvalidPrefix(0x0A, FieldType::Int32))
+        ));
+        assert!(matches!(
+            decode_compact_int(&[0x0B, 1, 2, 3, 4], 0, NULL_INT64, IntTarget::Int64),
+            Err(DecodeError::InvalidPrefix(0x0B, FieldType::Int64))
         ));
     }
 
     #[test]
     fn scalar_decoders_reject_non_null_prefixes_below_their_base() {
         assert!(matches!(
-            decode_float(&[0x06], 0),
-            Err(DecodeError::InvalidPrefix(0x06, FieldType::Float))
+            decode_float(&[0x05], 0),
+            Err(DecodeError::InvalidPrefix(0x05, FieldType::Float))
+        ));
+        assert!(matches!(
+            decode_float(&[0x07], 0),
+            Err(DecodeError::InvalidPrefix(0x07, FieldType::Float))
         ));
         assert!(matches!(
             decode_double(&[0x05], 0),
@@ -889,6 +994,14 @@ mod tests {
             decode_time(&[0x0B], 0),
             Err(DecodeError::InvalidPrefix(0x0B, FieldType::Time))
         ));
+    }
+
+    #[test]
+    fn decode_float_zero() {
+        assert_eq!(
+            decode_float(&[0x06], 0).unwrap(),
+            (FieldValue::Float(Some(0.0)), 1)
+        );
     }
 
     #[test]
@@ -1017,7 +1130,7 @@ mod tests {
 
     #[test]
     fn decode_float_example() {
-        // Full 4-byte float: prefix 0x0B = base 7 + 4 bytes
+        // Full 4-byte float: prefix 0x0B = 4-byte f32 LE
         let data = [0x0B, 0xEC, 0xF1, 0x33, 0x44];
         let (val, end) = decode_float(&data, 0).unwrap();
         let expected = f32::from_le_bytes([0xEC, 0xF1, 0x33, 0x44]);
@@ -1033,6 +1146,92 @@ mod tests {
         assert_eq!(
             decode_float(&[NULL_FLOAT], 0).unwrap(),
             (FieldValue::Float(None), 1)
+        );
+    }
+
+    #[test]
+    fn decode_float_rejects_old_stripped_prefixes_and_truncation() {
+        for bad in [0x07u8, 0x08, 0x09, 0x0A, 0x0C] {
+            assert!(matches!(
+                decode_float(&[bad, 0, 0, 0, 0], 0),
+                Err(DecodeError::InvalidPrefix(p, FieldType::Float)) if p == bad
+            ));
+        }
+        assert!(matches!(
+            decode_float(&[0x0B, 1, 2, 3], 0),
+            Err(DecodeError::UnexpectedEof)
+        ));
+    }
+
+    #[test]
+    fn decode_int_boundaries_and_truncation() {
+        // 0x06 zero across all integer targets
+        assert_eq!(
+            decode_compact_int(&[0x06], 0, NULL_BYTE, IntTarget::Byte).unwrap(),
+            (FieldValue::Byte(Some(0)), 1)
+        );
+        assert_eq!(
+            decode_compact_int(&[0x06], 0, NULL_INT16, IntTarget::Int16).unwrap(),
+            (FieldValue::Int16(Some(0)), 1)
+        );
+        assert_eq!(
+            decode_compact_int(&[0x06], 0, NULL_INT64, IntTarget::Int64).unwrap(),
+            (FieldValue::Int64(Some(0)), 1)
+        );
+
+        // Minimum signed boundaries
+        let mut min32 = vec![0x09];
+        min32.extend_from_slice(&i32::MIN.to_le_bytes());
+        assert_eq!(
+            decode_compact_int(&min32, 0, NULL_INT32, IntTarget::Int32).unwrap(),
+            (FieldValue::Int32(Some(i32::MIN)), 5)
+        );
+        assert_eq!(
+            decode_compact_int(&min32, 0, NULL_INT64, IntTarget::Int64).unwrap(),
+            (FieldValue::Int64(Some(i32::MIN as i64)), 5)
+        );
+        let mut min64 = vec![0x0A];
+        min64.extend_from_slice(&i64::MIN.to_le_bytes());
+        assert_eq!(
+            decode_compact_int(&min64, 0, NULL_INT64, IntTarget::Int64).unwrap(),
+            (FieldValue::Int64(Some(i64::MIN)), 9)
+        );
+
+        // Truncated payloads (including former 3-byte 0x09 and 4-byte 0x0A lengths)
+        assert!(matches!(
+            decode_compact_int(&[0x08, 0x01], 0, NULL_INT16, IntTarget::Int16),
+            Err(DecodeError::UnexpectedEof)
+        ));
+        assert!(matches!(
+            decode_compact_int(&[0x09, 0x01, 0x02, 0x03], 0, NULL_INT32, IntTarget::Int32),
+            Err(DecodeError::UnexpectedEof)
+        ));
+        assert!(matches!(
+            decode_compact_int(
+                &[0x0A, 0x01, 0x02, 0x03, 0x04],
+                0,
+                NULL_INT64,
+                IntTarget::Int64
+            ),
+            Err(DecodeError::UnexpectedEof)
+        ));
+    }
+
+    #[test]
+    fn public_decode_field_ignores_integer_base_and_preserves_date_flag_compat() {
+        let data = [0x09, 0xC0, 0xCD, 0x17, 0x00];
+        assert_eq!(
+            decode_field(&data, 0, FieldType::Int32, false, false, 6).unwrap(),
+            (FieldValue::Int32(Some(1_560_000)), 5)
+        );
+        assert_eq!(
+            decode_field(&data, 0, FieldType::Int32, false, false, 5).unwrap(),
+            (FieldValue::Int32(Some(1_560_000)), 5)
+        );
+        let date_with_flag = [0x00, 0x0D, 0x7A, 0xA6, 0x00];
+        assert_eq!(
+            decode_field(&date_with_flag, 0, FieldType::Date, true, true, 6).unwrap(),
+            (FieldValue::Date(Some("2016-09-05".to_string())), 5)
         );
     }
 

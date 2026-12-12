@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- E2 compact integers now decode using width tags (`0x06` = 0, `0x07` = 1-byte
+  unsigned, `0x08` = 2-byte signed LE, `0x09` = 4-byte signed LE, `0x0A` =
+  8-byte signed LE) instead of `prefix - base`, and E2 `Float` accepts `0x06`
+  for `0.0` alongside `0x0B` for 4-byte IEEE-754 floats. This fixes the
+  "multiple exact Int32 framings" and trailing-byte refusals on mixed-width
+  records, removes the obsolete base-detection and date-flag heuristics, and
+  fixes silent misdecoding of negative 2-byte values in `Int32`/`Int64`
+  columns (previously zero-extended instead of sign-extended, e.g., `-54` read
+  as `65482`). Fixes #83 and supersedes #55.
 - Lockfile updates url 2.5.8 to 2.5.9 and form_urlencoded 1.2.2 to 1.2.3 in
   both `Cargo.lock` and `fuzz/Cargo.lock` (RUSTSEC-2026-0592, stack overflow
   in `Url::origin()` on nested `blob:` URLs).

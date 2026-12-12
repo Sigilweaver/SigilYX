@@ -171,26 +171,23 @@ Bool does NOT use compact integer encoding. It is always exactly 1 byte.
 
 ##### Integer Types (Byte, Int16, Int32, Int64)
 
-**Compact prefix encoding.** A prefix byte P is followed by (P − BASE) value bytes in little-endian order. The standard base is **6**:
+**Width-tagged compact encoding.** The prefix byte directly selects the payload width (not `prefix - base`). The writer picks the smallest representation that holds the value:
 
-| Prefix | Value Bytes | Range | Notes |
-|--------|-------------|-------|-------|
-| `0x06` | 0 | Value = 0 | Zero stored with no data bytes |
-| `0x07` | 1 | 0-255 | Single byte |
-| `0x08` | 2 | 0-65,535 | |
-| `0x09` | 3 | 0-16,777,215 | |
-| `0x0A` | 4 | Full Int32 range | |
-| `0x0B`-`0x0E` | 5-8 | Int64 range | For Int64 only |
+| Prefix | Value Bytes | Representation | Range | Allowed for |
+|--------|-------------|----------------|-------|-------------|
+| `0x06` | 0 | Zero (no payload bytes) | `0` | Byte, Int16, Int32, Int64 |
+| `0x07` | 1 | Unsigned 8-bit (`u8`) | `0..=255` | Byte, Int16, Int32, Int64 |
+| `0x08` | 2 | Signed 16-bit LE (`i16`, sign-extended) | `-32,768..=32,767` | Int16, Int32, Int64 |
+| `0x09` | 4 | Signed 32-bit LE (`i32`, sign-extended) | `-2,147,483,648..=2,147,483,647` | Int32, Int64 |
+| `0x0A` | 8 | Signed 64-bit LE (`i64`) | Full `i64` range | Int64 |
 
-A value is stored using the **minimum number of bytes** - leading zero bytes (in LE, these are trailing high bytes) are stripped. Example: value 1 = prefix `0x07` + byte `0x01` (2 bytes total). Value 9999 = prefix `0x08` + bytes `0x0F 0x27` (3 bytes total).
+Because `0x08` is signed 16-bit, positive values in `32,768..=65,535` are written with `0x09` (4-byte signed LE), and negative values in `-32,768..=-1` are written with `0x08` (2-byte signed LE, sign-extended to the target type). Example: `1,560,000` = `0x09 C0 CD 17 00`; `30,000` = `0x08 30 75`; `-54` = `0x08 CA FF`; `56,348` = `0x09 1C DC 00 00`.
 
-**Base variant (base=5).** Some files use **base 5** instead of base 6 for integer types. In these files, the prefix formula becomes P − 5 value bytes. Values tend to use **fixed-width encoding** (always 4 data bytes for Int32, prefix `0x09`), rather than minimum-byte encoding. The base variant applies uniformly to all integer types within a file. There is no known header flag that distinguishes the two variants; decoders must auto-detect by trying both bases on sample records and selecting whichever produces more valid decodes. Verified across 26 dragnet files: 11 use base=5, 7 use base=6 for Int32.
+There is no base-5 variant and no per-file base auto-detection: what previously looked like a base-5 Int32 variant was `0x09` carrying 4 bytes rather than 3.
 
-**Null encoding:** Two mechanisms:
-1. **Below-base null:** Any prefix byte P where P < base (i.e., `P < 0x06`) encodes null. Consumes 1 byte. This is the standard null for non-nullable or default-value fields.
-2. **Type-specific null byte:** `0x49` for Int32, `0x4A` for Int64, `0x45` for Int16. See [Type-Specific Null Bytes](#type-specific-null-bytes). Used for explicitly nullable fields (e.g., CSV-imported data where the source column can be empty).
+**Null encoding:** Type-specific null byte (`0x47` for Byte, `0x45` for Int16, `0x49` for Int32, `0x4A` for Int64). See [Type-Specific Null Bytes](#type-specific-null-bytes). Prefixes wider than the field's declared type or outside `{0x06..=0x0A, null}` are invalid.
 
-**Verified:** Exact round-trip on 99,245 records across 65 files with Int32, Int64, and Int16 fields (base=6). Additionally verified base=5 variant across 11 files from dragnet corpus. Negative integer encoding TBD (not observed in corpus; likely requires full byte width, e.g., −1 as Int32 = `0x0A FF FF FF FF`).
+**Verified:** Exact decode across all 183 unique E2 files in [Sigilweaver/YXDB-Sources](https://github.com/Sigilweaver/YXDB-Sources) (3.64M records) plus `market_data.yxdb` from Source X (1.33M records): `0x06`, `0x07` (including 266,695 values >= 128 across Int16/Int32/Int64), `0x08` (including 22,904 negative 2-byte values cross-checked against Double reference data in `Task1Output.yxdb`), and `0x09` (including 33,393 values in `32,768..=65,535`). Negative 4-byte (`0x09`) and 8-byte (`0x0A`) payloads follow the same signed LE rule but have not yet appeared in the public corpus.
 
 ##### V_WString / V_String
 
@@ -212,23 +209,17 @@ Example: `0x83 41 4E 44` = string "AND" (prefix `0x83` = 3 bytes, then "AND" in 
 
 ##### Float
 
-**Compact prefix encoding with base 7.** Stores IEEE 754 single-precision (4-byte) float values with leading-zero stripping.
+Stores IEEE 754 single-precision (4-byte) float values using the shared zero tag `0x06` or full 4-byte tag `0x0B`:
 
 | Prefix | Value Bytes | Meaning |
-|--------|-------------|--------|
-| `0x00`-`0x06` | 0 | Null (below-base) |
-| `0x07` | 0 | Value = 0.0 |
-| `0x08` | 1 | 1 byte of IEEE 754 |
-| `0x09` | 2 | 2 bytes |
-| `0x0A` | 3 | 3 bytes |
-| `0x0B` | 4 | Full 4-byte IEEE 754 single |
+|--------|-------------|---------|
+| `0x06` | 0 | Value = 0.0 (zero, no data bytes) |
+| `0x0B` | 4 | Full 4-byte IEEE 754 single (`f32 LE`) |
 | `0x4B` | 0 | Null (type-specific null byte) |
 
-The value bytes are the IEEE 754 representation in little-endian with leading zero bytes stripped. To reconstruct: pad with trailing zero bytes to 4 bytes, then interpret as `f32 LE`.
+Example: ICD code 715.97 -> IEEE 754 = `0x4433F1EC` -> LE bytes `EC F1 33 44` -> prefix `0x0B EC F1 33 44` (5 bytes total). Value `0.0` -> prefix `0x06` (1 byte total).
 
-Example: ICD code 715.97 → IEEE 754 = `0x4433F1EC` → LE bytes `EC F1 33 44` → 4 bytes, prefix `0x0B EC F1 33 44` (5 bytes total).
-
-**Verified:** Zero-error round-trip on 11,476 Float field values across 3 healthcare files.
+**Verified:** Zero-error decode across all 7 Float files in the corpus (702 zero values via `0x06`, 63,396 non-zero values via `0x0B`, 6,165 nulls via `0x4B`).
 
 ##### Double
 
@@ -266,11 +257,11 @@ Example: population 33,756,000.0 → IEEE 754 = `0x4180168000000000` → LE byte
 | `0x0E` | 4 | Full 4-byte date serial |
 | `0x4D` | 0 | Null (type-specific null byte) |
 
-The value bytes encode the date serial number in little-endian. Example: 2016-09-05 = day 42618 → `0x0D 8A A6 00` (prefix + 3 bytes). Day serial 42618 = 0x00A68A.
+The value bytes encode the date serial number in little-endian. Example: 2016-09-05 = day 42618 -> `0x0D 7A A6 00` (prefix + 3 bytes). Day serial 42618 = `0x00A67A`.
 
-**Date flag byte:** A single `0x00` byte appears **before the first Date-typed field** in each record, in **some** files that contain Date fields. This flag is present once per record (before the first Date field only, regardless of how many Date fields exist). **Not present** in files without Date fields, and **not present** in all files with Date fields - the CityBike file (which has both DateTime and Date fields) does NOT have a date flag byte. The flag's presence may depend on the Alteryx version or workflow configuration. Decoders should auto-detect by sampling records with both interpretations.
+**No separate date flag byte:** Earlier analysis saw a `0x00` byte before the first Date field in healthcare files whose preceding field was a 4-byte Int32 (`0x09`) with high byte `0x00`; reading `0x09` as 4 bytes removes the stray `0x00`. All 21 corpus files with Date columns decode directly with no date flag byte.
 
-**Verified:** Zero-error round-trip on all Date values in 3 healthcare files (23,103 records, with date flag) and CityBike (56,164 records, without date flag).
+**Verified:** Zero-error decode across all 21 corpus files with Date fields (1,373,695 non-null `0x0D` values and 1,147,133 `0x4D` nulls).
 
 ##### DateTime
 
@@ -315,18 +306,15 @@ Not observed in corpus. Predicted: base 12, type-specific null byte `0x4F`. The 
 
 ##### Byte
 
-**Compact prefix encoding with base 6.** Identical to Int16/Int32/Int64 encoding. A prefix byte P is followed by (P − 6) value bytes in LE. Since Byte values are 0-255, only prefix `0x06` (zero) and `0x07` (1 byte) are used in practice.
+Uses the same width-tagged integer encoding as Int16/Int32/Int64, restricted to widths that fit a byte:
 
 | Prefix | Value Bytes | Meaning |
 |--------|-------------|--------|
-| `0x00`-`0x05` | 0 | Null (below-base) |
 | `0x06` | 0 | Value = 0 |
-| `0x07` | 1 | 1 data byte (0-255) |
+| `0x07` | 1 | 1 data byte (`0..=255`, unsigned) |
 | `0x47` | 0 | Null (type-specific, 0x40 + type code 7) |
 
-**IMPORTANT: Byte always uses base=6, even in files where Int32 uses the base=5 variant.** The base=5 variant does NOT apply to Byte.
-
-**Verified:** Zero-error round-trip on 10,002 Byte field values across 3 files (EPL 2018: 21 records × 1 Byte field, Top 3 Players: 9 records × 1 Byte field, Golf Hole Difficulty: 4,986 records × 2 Byte fields). All values decoded correctly: ages 21-30 for football players, holes 1-18 and pars 3-5 for golf data.
+**Verified:** Zero-error decode on 10,002 Byte field values across 3 files (EPL 2018: 21 records x 1 Byte field, Top 3 Players: 9 records x 1 Byte field, Golf Hole Difficulty: 4,986 records x 2 Byte fields). All values decoded correctly: ages 21-30 for football players, holes 1-18 and pars 3-5 for golf data.
 
 ##### Blob
 
@@ -476,13 +464,9 @@ E2 uses a **type-specific null byte** system for nullable fields. When a field v
 | DateTime | 14 | `0x4E` | **CONFIRMED** |
 | Time | 15 | `0x4F` | Predicted |
 
-**Key distinction:** Fields can be null via two mechanisms:
-1. **Below-base null** (compact int prefix P < base): Used for non-nullable or default-value fields. This is the standard "zero/null" encoding produced by formula-coalesced fields (e.g., `IIF(IsNull(x), 0, x)`).
-2. **Type-specific null byte** (0x40 + type_code): Used for explicitly nullable fields, such as those imported directly from CSV without null-coalescing. This single-byte null is distinct from any valid encoding prefix for that type.
+**Key distinction:** Fixed-width and numeric types (`Bool`, `Byte`, `Int16`, `Int32`, `Int64`, `Float`, `Double`, `Date`, `DateTime`, `Time`) use their type-specific null byte (`0x40 + type_code`, with `0x4C` also observed for `Double`); prefixes below their minimum value tag (for example `< 0x06` for integers) are invalid rather than alternative nulls. Variable-length types (`String`, `WString`, `V_String`, `V_WString`, `Blob`, `SpatialObj`) and `FixedDecimal` accept both `0x00` and their type-specific null byte.
 
-Both null mechanisms coexist: a decoder must check for the type-specific null byte FIRST (if the field is nullable), then fall through to the standard compact-int decoder.
-
-**Verified:** Confirmed across 65 files. Files with nullable fields (CSV-imported data, nullable workflow outputs) require type-specific null bytes. Files with formula-coalesced or non-nullable fields work with below-base nulls only. V_WString null byte `0x41` confirmed in AoC files (Day07_temp: 51 of 339 records had null V_WString values).
+**Verified:** Confirmed across all 183 unique E2 files in [Sigilweaver/YXDB-Sources](https://github.com/Sigilweaver/YXDB-Sources). V_WString null byte `0x41` confirmed in AoC files (Day07_temp: 51 of 339 records had null V_WString values); numeric and temporal type-specific null bytes confirmed across healthcare, financial, and workflow datasets.
 
 #### Footer
 
@@ -613,16 +597,12 @@ Every encoding below was verified against real E2 files with zero-error round-tr
 | Block type 0x02 (Snappy raw) | 65 blocks across 67 files | - |
 | Record framing (u32 LE size prefixes) | All decompressed blocks | 112,345 |
 | Bool (0x14=false, 0x15=true) | AoC files | corpus-wide |
-| Int16 (compact base 6) | AoC files | corpus-wide |
-| Int32 (compact base 6) | AoC + healthcare files | corpus-wide |
-| Int64 (compact base 6) | Healthcare files (Task1) | 13,100 |
-| Float (compact base 7, IEEE 754 LE) | Healthcare files | 11,476 values |
-| Date (compact base 0x0A, day serial) | Healthcare files | 23,103 |
+| Int16, Int32, Int64 (width tags `0x06`/`0x07`/`0x08`/`0x09`/`0x0A`) | 183 unique files in [Sigilweaver/YXDB-Sources](https://github.com/Sigilweaver/YXDB-Sources) + Source X (`market_data.yxdb`) | corpus-wide |
+| Float (`0x06`=0.0, `0x0B`=4B f32, `0x4B`=null) | 7 corpus files | 70,263 values |
+| Date (`0x0D`=3B day serial, `0x4D`=null) | 21 corpus files | 2,520,828 values |
 | V_String (UTF-8, 0x80\|len / 0x01+u16) | AoC + healthcare files | corpus-wide |
 | V_WString (UTF-8, 0x80\|len / 0x01+u16) | AoC files (46 files) | corpus-wide |
 | Type-specific null bytes (0x40+type_code) | 6 types confirmed | corpus-wide |
-| Below-base null encoding | All types | corpus-wide |
-| Date flag byte (0x00 before first Date field) | 3 healthcare files | 23,103 |
 | Double encoding (base 4, zero at 0x06, 8-byte IEEE 754) | 3 files | 66,218 |
 | DateTime encoding (base 8, packed day serial + centiseconds) | 1 file (CityBike) | 56,164 |
 | Footer basic structure (sentinel + 28 bytes + YXE2) | All 67 files | - |
@@ -631,9 +611,8 @@ Every encoding below was verified against real E2 files with zero-error round-tr
 **These cover all field types actually present in the corpus: Bool, Int16, Int32, Int64, Float, Double, Date, DateTime, V_String, V_WString, String, FixedDecimal.** This is a practical superset of what most Alteryx workflows produce.
 
 | String (identical to V_String encoding) | Dragnet Source S (EPL, kumarritik24) | 320 records |
-| FixedDecimal (packed BCD with scale) | Dragnet Source S (kumarritik24) | 299 records × 3 fields |
-| Int32 base=5 variant (auto-detected) | 11 dragnet files | corpus-wide |
-| Byte (compact base 6, same as Int16/Int32/Int64) | 3 files (EPL, Top 3 Players, Golf Hole Difficulty) | 10,002 values |
+| FixedDecimal (packed BCD with scale) | Dragnet Source S (kumarritik24) | 299 records x 3 fields |
+| Byte (`0x06`=0, `0x07`=u8, `0x47`=null) | 3 files (EPL, Top 3 Players, Golf Hole Difficulty) | 10,002 values |
 | Blob (inline 0x02+u16, blob ref 0x12+u64 file offset) | 2 files (blood cell holdout, loan random forest) | 25 values |
 | SpatialObj (inline 0x03+u16, blob ref 0x13+u64 file offset) | 3 files (Gulf of Maine, Maine Counties, Tree Survey) | 200,017 values |
 | Block types 0x03, 0x04 (spatial index, skip-friendly) | 3 files with SpatialObj | - |
@@ -646,7 +625,7 @@ These follow directly from confirmed patterns and are near-certain to be correct
 | Feature | Prediction | Basis |
 |---------|-----------|-------|
 | Null bytes: Bool=0x43, Int16=0x45, Byte=0x47, Time=0x4F | 0x40 + type_code | Pattern confirmed for 9 types (V_String, V_WString, Int32, Int64, Float, Double, Date, DateTime, FixedDecimal); arithmetic is unambiguous |
-| Negative integers | Full-width signed LE bytes (prefix = base + sizeof(type), e.g. Int32 −1 → `0x0A FF FF FF FF`) | Compact encoding strips leading zeros; negatives have 0xFF fill, so max prefix is expected |
+| Negative 4-byte (`0x09`) and 8-byte (`0x0A`) integers | Signed two's-complement LE, sign-extended | Follows confirmed signed 2-byte (`0x08`) behavior; not yet observed in the public corpus |
 
 ### Tier 3 - Medium-Confidence Predictions
 
@@ -673,8 +652,7 @@ These have no observed samples and no reliable pattern to extrapolate from.
 
 **What's still needed:**
 - Ideally files with **Time** or **WString** fields (both predicted with high confidence but unverified)
-
-**Base=5 variant clarification:** The base=5 variant applies to Int32 (and likely Int64). Byte always uses base=6 regardless. Decoders must auto-detect by trial.
+- Public files containing negative 4-byte (`0x09`) or 8-byte (`0x0A`) integers to directly exercise those widths
 
 ---
 
@@ -688,12 +666,12 @@ These have no observed samples and no reliable pattern to extrapolate from.
 - ~~**What do the block header bytes encode?**~~ - **ANSWERED.** The `0x0A` marker + varint is the Snappy length prefix. What appeared to be "block header bytes" were the first bytes of the Snappy-decompressed content: 3×u32 LE fields (inner_size, record_count, field_3) followed by raw record data.
 - ~~**What is the footer metadata?**~~ - **PARTIALLY ANSWERED.** The 28 bytes between sentinel and `YXE2` magic contain at least: a file offset (Field A), and the total record count (appears twice in the 7×u32 structure). Full field semantics TBD for multi-block files.
 - ~~**What does `field_3` encode for multi-record blocks?**~~ - **ANSWERED: it's the byte size of the first record.** The record data uses variable-length framing where each subsequent record is preceded by a u32 LE size prefix. The first record's size is stored in the block header at offset 8.
-- ~~**How are Float/Date types encoded?**~~ - **ANSWERED.** Float uses compact prefix with base 7 (IEEE 754 LE with leading-zero stripping). Date uses compact prefix with base 0x0A (date serial = days since 1899-12-30). See field encoding sections.
-- ~~**How are nulls encoded?**~~ - **ANSWERED.** Two mechanisms: below-base prefix (prefix < base), and type-specific null bytes (0x40 + type_code). See [Type-Specific Null Bytes](#type-specific-null-bytes).
+- ~~**How are Float/Date types encoded?**~~ - **ANSWERED.** Float uses `0x06` for `0.0`, `0x0B` + 4-byte IEEE 754 LE, and `0x4B` for null. Date uses `0x0D` + 3-byte day serial (days since 1899-12-30) and `0x4D` for null. See field encoding sections.
+- ~~**How are nulls encoded?**~~ - **ANSWERED.** Type-specific null bytes (`0x40 + type_code`), plus `0x00` for variable-length types and FixedDecimal. See [Type-Specific Null Bytes](#type-specific-null-bytes).
 - ~~**Bool true value?**~~ - **ANSWERED.** `0x15` = true, `0x14` = false.
-- **Date flag byte inconsistency:** The `0x00` flag byte before the first Date field was confirmed in 3 healthcare files but is ABSENT in CityBike (which has both DateTime and Date fields). The flag may be version-dependent or related to whether DateTime fields precede Date. Decoders must auto-detect by sampling.
-- **Negative integer encoding:** Not observed in corpus. Likely represented as full-width signed LE bytes (e.g., −1 as Int32 = `0x0A FF FF FF FF`).
-- ~~**Double encoding:**~~ - **ANSWERED.** Base 4, zero at 0x06, full 8-byte IEEE 754 for non-zero. See [Double](#double) section.
+- ~~**Date flag byte inconsistency:**~~ - **ANSWERED.** There is no separate date flag byte; the `0x00` seen before Date in healthcare files was the fourth byte of a preceding 4-byte `0x09` Int32.
+- ~~**Negative integer encoding:**~~ - **ANSWERED.** `0x08` (2-byte), `0x09` (4-byte), and `0x0A` (8-byte) payloads are signed little-endian and sign-extended to the target integer type; `0x07` is 1-byte unsigned. Confirmed on 22,904 negative 2-byte values in `Task1Output.yxdb`; negative 4-byte and 8-byte payloads are not yet present in the public corpus.
+- ~~**Double encoding:**~~ - **ANSWERED.** Zero at `0x06`, full 8-byte IEEE 754 at `0x0C`, null at `0x48`/`0x4C`. See [Double](#double) section.
 - ~~**DateTime encoding:**~~ - **ANSWERED.** Base 8, packed u48 (day serial × 2^24 + centisecond of day). See [DateTime](#datetime) section.
 - ~~**FixedDecimal encoding:**~~ - **ANSWERED.** Packed BCD with embedded scale and sign. Marker byte `0x04`, prefix determines digit count, scale byte from metadata. See [FixedDecimal](#fixeddecimal) section.
 - ~~**String encoding:**~~ - **ANSWERED.** Identical to V_String (0x80|len for short, 0x01+u16 for long). See [String](#string) section.
@@ -702,8 +680,8 @@ These have no observed samples and no reliable pattern to extrapolate from.
 - **Type 0x01 integrity hash:** The 16 bytes at offset 8-23 in the blob block header may be an MD5 hash. Purpose and verification TBD.
 - ~~**SpatialObj encoding:**~~ **ANSWERED.** Uses `0x03` + u16 for inline, `0x13` + u64 for blob reference. Binary data is ESRI Shapefile geometry records.
 - ~~**Blob encoding:**~~ **ANSWERED.** Uses `0x02` + u16 for inline, `0x12` + u64 for blob reference. File offset points to type 0x01 block.
-- ~~**Byte encoding:**~~ **ANSWERED.** Compact integer base=6, identical to Int16/Int32/Int64. Always uses base=6 even in base=5 variant files.
-- **Base=5 variant scope:** Confirmed that base=5 applies to Int32 only (not Byte). Int16/Int64 base=5 behavior unconfirmed.
+- ~~**Byte encoding:**~~ **ANSWERED.** Width-tagged integer encoding (`0x06`=0, `0x07`=u8, `0x47`=null).
+- ~~**Base=5 variant scope:**~~ - **ANSWERED.** There is no base-5 variant; integer prefixes directly select payload width (`0x06`=0, `0x07`=1B unsigned, `0x08`=2B signed, `0x09`=4B signed, `0x0A`=8B signed).
 - **Block types 0x03 and 0x04:** Spatial index blocks. Internal format uses compressed/delta encoding (not fully reversed). Decoders can safely skip these blocks.
 
 ---
@@ -1367,9 +1345,22 @@ Extracted from `Analytics/EHR Data Transformation.yxzp` (SHA-256: `87CF416F...0F
 | W1 | `order_items.yxdb` | 29,227 | `80749E132037AB6449B1EA51F5F4E52D1AE3013AB2DC2C0B661B5133E07D8D1E` |
 | W2 | `orders.yxdb` | 23,149 | `EF80391E108626D4B2329D7E01EF594308A37A9990F1AB59B30E68D6AB2AE100` |
 
+### Source X: ashercurtis/datasets.io
+
+Public academic accounting dataset (ACCTG320) containing an E2 `.yxdb` inside a `.yxzp` package, verified against byte-level decoding with no vendor software involved.
+
+- **Repository:** https://github.com/ashercurtis/datasets.io
+- **Commit:** `2f053c1d66bfef122bbff889641499f087c32eb1`
+- **Container file:** `ACCTG320/datasets/11_financial_cases/02_disclosure_case.yxzp` (25,141,453 bytes, SHA-256 `3D1594A1C0BB4059E33A4FAA3DA519070B835B1CB20A409B7B16DF578ABF9573`)
+- **Independence from SigilYX:** Yes - public course dataset by an unrelated university instructor.
+
+| # | File | Size | SHA-256 |
+|---|------|------|---------|
+| X1 | `market_data.yxdb` (extracted from `02_disclosure_case.yxzp`) | 24,369,982 | `6439182C1786B99FBE3725FFDC28853D129791AD53C1168319BCED80F2631989` |
+
 ### Summary
 
-**118 E2 files** across 23 sources (Sources A-G: 72 files, Sources H-W: 46 files).
+The initial catalog below documents **119 E2 files** across 24 individually enumerated sources (Sources A-G: 72 files, Sources H-X: 47 files); the full expanded public corpus is indexed in [Sigilweaver/YXDB-Sources](https://github.com/Sigilweaver/YXDB-Sources) (183 unique E2 files).
 
 | Source | Files | Software Heritage |
 |--------|-------|-------------------|
@@ -1396,6 +1387,7 @@ Extracted from `Analytics/EHR Data Transformation.yxzp` (SHA-256: `87CF416F...0F
 | U: sarincr/Data-Analytics-with-Alteryx | 3 | Archived |
 | V: ziadasal/alteryx-mini-projects | 1 | Archived |
 | W: zulekhapathan/Customer-orders-Workflow-using-Alteryx-designer | 2 | Archived |
+| X: ashercurtis/datasets.io | 1 | Public GitHub commit |
 
 ---
 
