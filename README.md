@@ -21,7 +21,7 @@ If SigilYX is useful to you, starring the repo helps other people find it.
 | Package | Install | Docs |
 |---------|---------|------|
 | **Python** (`sigilyx`) | `pip install sigilyx` | [PyPI](https://pypi.org/project/sigilyx/) - [API docs](https://sigilweaver.app/sigilyx/) |
-| **Rust** (`sigilyx`) | `sigilyx = "0.3"` in `Cargo.toml` | [crates.io](https://crates.io/crates/sigilyx) - [docs.rs](https://docs.rs/sigilyx) |
+| **Rust** (`sigilyx`) | `sigilyx = "0.5"` in `Cargo.toml` | [crates.io](https://crates.io/crates/sigilyx) - [docs.rs](https://docs.rs/sigilyx) |
 
 ## What's in the box
 
@@ -56,7 +56,7 @@ df.yxdb.write("output.yxdb")
 ```rust
 use sigilyx::{read_yxdb, write_yxdb, SpatialMode};
 
-let df = read_yxdb("data.yxdb", SpatialMode::Wkb)?;
+let df = read_yxdb("data.yxdb", SpatialMode::Wkb, false)?;
 write_yxdb("output.yxdb", &df, &[])?;
 ```
 
@@ -106,6 +106,13 @@ pytest tests/ -v
 ```
 
 </details>
+
+## Known issues
+
+On E2 files, `scan_yxdb(...).collect()` can raise a Polars schema error
+for Date, DateTime, Time or FixedDecimal fields. The scan expects native
+types while the E2 reader returns strings. Use `read_yxdb(...)` to read
+these files eagerly. See [#89](https://github.com/Sigilweaver/SigilYX/issues/89).
 
 ## License
 

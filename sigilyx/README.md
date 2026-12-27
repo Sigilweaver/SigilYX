@@ -12,7 +12,7 @@ YXDB is the native binary format used by [Alteryx](https://www.alteryx.com/) Des
 
 ## Features
 
-- **Read and write** - full round-trip for all 17 E1 field types; E2 read support for 13 verified types
+- **Read and write** - full round-trip for all 17 E1 field types; E2 read support for 15 verified types
 - **Polars integration** - reads directly into `polars::DataFrame` via Arrow array construction
 - **Columnar reader** - memory-mapped I/O, parallel block decompression
 - **Row reader** - iterate record-by-record with typed `FieldValue` variants
@@ -25,7 +25,7 @@ YXDB is the native binary format used by [Alteryx](https://www.alteryx.com/) Des
 
 ```toml
 [dependencies]
-sigilyx = "0.3"
+sigilyx = "0.5"
 ```
 
 ## Quick Start
@@ -34,7 +34,7 @@ sigilyx = "0.3"
 use sigilyx::{read_yxdb, write_yxdb, SpatialMode};
 
 // Read a YXDB file - returns a Polars DataFrame
-let df = read_yxdb("data.yxdb", SpatialMode::Wkb)?;
+let df = read_yxdb("data.yxdb", SpatialMode::Wkb, false)?;
 println!("{}", df);
 
 // Write it back out

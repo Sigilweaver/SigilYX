@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-26
+
 ### Fixed
 
 - E2 compact integers now decode using width tags (`0x06` = 0, `0x07` = 1-byte
@@ -47,6 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### API breaks
 
+- The Rust API now uses Polars 0.55 instead of 0.53. If you pass DataFrames
+  between SigilYX and a direct Polars dependency, use Polars 0.55 in both.
 - `YxdbError` gains the `InvalidAttribute` variant, so exhaustive matches on
   it need a new arm.
 - `e1::header::decode_utf16_le` is deprecated in favor of the new fallible
@@ -67,15 +71,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.55, which changed `ChunkedArray` iteration (`&ChunkedArray::into_iter()`
   and `into_no_null_iter()` were removed in favor of `.iter()`/
   `.no_null_iter()`); internal call sites in `spatial.rs`, `e1/reader.rs`,
-  `e1/writer.rs`, and `e2/reader.rs` were updated accordingly. No public API
-  changes. RUSTSEC-2026-0194/-0195 (quick-xml, pulled in transitively via
+  `e1/writer.rs`, and `e2/reader.rs` were updated accordingly.
+  RUSTSEC-2026-0194/-0195 (quick-xml, pulled in transitively via
   `polars-io`'s optional `object_store` dependency) remain blocked upstream;
   see #26.
 - Updated `rustls` to 0.23.46 and `rustls-webpki` to 0.103.16 in the
   lockfile, clearing the rustls advisories and RUSTSEC-2026-0382. No code or
   API changes.
-- Updated `quick-xml` to 0.42, which moved to a `&str`-based API; the E1 and
-  E2 metadata XML parsers were adjusted accordingly. No public API changes.
+- Updated `quick-xml` to 0.43 and adapted the E1 and E2 metadata parsers
+  to the `&str` API introduced in 0.42.
 - `CITATION.cff` identifies the Zenodo concept DOI (10.5281/zenodo.20470608),
   which resolves to the latest archived version, instead of the DOI of the
   0.3.0 version record.
