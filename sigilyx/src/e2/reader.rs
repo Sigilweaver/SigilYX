@@ -1247,7 +1247,7 @@ mod tests {
             Some(-24)
         );
         assert_eq!(df.column("w").unwrap().str().unwrap().get(0), Some("-24"));
-        assert!(df.get_columns().iter().all(|c| c.null_count() == 1));
+        assert!(df.columns().iter().all(|c| c.null_count() == 1));
     }
 
     #[test]
