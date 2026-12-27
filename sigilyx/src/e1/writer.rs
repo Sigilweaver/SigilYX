@@ -1092,12 +1092,13 @@ fn serialize_field_into(
         FieldType::FixedDecimal => {
             // Support both Decimal (i128) and Float64 input columns
             match col.dtype() {
-                DataType::Decimal(_, _) => {
+                DataType::Decimal(_, source_scale) => {
                     let decimal_ca = col
                         .decimal()
                         .map_err(|e| YxdbError::ConversionError(e.to_string()))?;
                     match decimal_ca.phys.get(row) {
                         Some(val) => {
+                            let val = rescale_decimal(field, val, *source_scale)?;
                             let s = format_decimal_i128(val, field.scale);
                             check_decimal_width(field, &s)?;
                             write_fixed_ascii(&mut fixed[off..off + field.size], &s);
@@ -1354,6 +1355,31 @@ fn format_decimal_i128(value: i128, scale: usize) -> String {
     } else {
         format!("{}.{:0>width$}", int_part, frac_part, width = scale)
     }
+}
+
+/// Convert an unscaled decimal from the column's scale to the field's scale.
+/// The two differ when a type override sets `scale`. Dropping a non-zero digit
+/// is an error.
+fn rescale_decimal(field: &FieldMeta, value: i128, source_scale: usize) -> Result<i128> {
+    if source_scale == field.scale {
+        return Ok(value);
+    }
+    let factor = 10i128.checked_pow(source_scale.abs_diff(field.scale) as u32);
+    let rescaled = if field.scale > 38 {
+        None
+    } else if field.scale > source_scale {
+        factor.and_then(|f| value.checked_mul(f))
+    } else {
+        factor.filter(|f| value % f == 0).map(|f| value / f)
+    };
+    rescaled.ok_or_else(|| {
+        YxdbError::ConversionError(format!(
+            "decimal {} in column '{}' cannot be written exactly with scale {}",
+            format_decimal_i128(value, source_scale),
+            field.name,
+            field.scale
+        ))
+    })
 }
 
 /// Refuse a decimal that does not fit its column. Cutting it would store a

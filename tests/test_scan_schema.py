@@ -123,3 +123,21 @@ def test_stream_writer_refuses_to_finish_after_a_failed_batch(tmp_path):
     with pytest.raises(Exception, match="earlier batch failed"):
         writer.finish()
     assert not path.exists()
+
+
+def _write_with_scale(path, values, scale):
+    df = pl.DataFrame({"d": values}, schema={"d": pl.Decimal(10, 2)})
+    override = {"d": {"type": "FixedDecimal", "size": 14, "scale": scale}}
+    yx.write_yxdb_with_overrides(path, df, override)
+    return yx.read_yxdb(path)["d"].to_list()
+
+
+def test_scale_override_keeps_decimal_values(tmp_path):
+    path = tmp_path / "scale.yxdb"
+    values = [Decimal("12.34"), Decimal("-0.50"), None]
+    assert _write_with_scale(path, values, 3) == values
+    assert _write_with_scale(path, values, 2) == values
+    assert _write_with_scale(path, [Decimal("-0.50"), None], 1) == [Decimal("-0.5"), None]
+    for bad_scale in (1, 0, 39):
+        with pytest.raises(Exception, match="cannot be written exactly"):
+            _write_with_scale(path, values, bad_scale)

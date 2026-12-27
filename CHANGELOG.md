@@ -39,6 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `e1::header::decode_utf16_le` keeps its signature but is deprecated because
   it is lossy.
 
+- Overriding the `scale` of a Decimal column with `write_yxdb_with_overrides`,
+  or with an explicit schema in Rust, now converts the values. They used to be stored with the decimal point in the
+  wrong place, so `12.34` written at scale 3 became `1.234`. A scale too small
+  to hold a value exactly raises an error.
+
 ### Behavior changes
 
 - E2 DataFrames now use native dates, timestamps, opt-in times and representable
