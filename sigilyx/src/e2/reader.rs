@@ -336,8 +336,7 @@ impl E2Reader {
             .zip(builders)
             .map(|(&field_idx, values)| {
                 let field = &self.fields[field_idx];
-                field_values_to_series(&field.name, field.field_type, values)
-                    .map(|s| s.into_column())
+                field_values_to_series(field, values).map(|s| s.into_column())
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -349,7 +348,8 @@ impl E2Reader {
     }
 
     /// Build a zero-row DataFrame carrying the projected columns' schema.
-    fn empty_dataframe(&self, columns: Option<&[&str]>) -> Result<DataFrame> {
+    /// This only uses metadata and does not decode records.
+    pub fn empty_dataframe(&self, columns: Option<&[&str]>) -> Result<DataFrame> {
         let projection = self.resolve_projection(columns)?;
         let builders = projection.iter().map(|_| Vec::new()).collect();
         self.build_dataframe(&projection, builders, 0)
@@ -545,13 +545,18 @@ impl E2Reader {
         let mut values = Vec::with_capacity(self.fields.len());
 
         for field in &self.fields {
-            let (val, consumed) = record::decode_field_at(record_data, offset, field.field_type)
-                .map_err(|e| {
-                    YxdbError::ConversionError(format!(
-                        "E2 decode error in field '{}' (offset {offset}): {e}",
-                        field.name
-                    ))
-                })?;
+            let (val, consumed) = record::decode_field_at(
+                record_data,
+                offset,
+                field.field_type,
+                record::TemporalOutput::Physical,
+            )
+            .map_err(|e| {
+                YxdbError::ConversionError(format!(
+                    "E2 decode error in field '{}' (offset {offset}): {e}",
+                    field.name
+                ))
+            })?;
             offset += consumed;
             values.push(val);
         }
@@ -637,13 +642,25 @@ enum Block {
     Blob(usize, Vec<u8>),
 }
 
+/// The BCD decoder supplies signed decimal digits with the wire scale.
+/// Never round a differing scale or convert through floating point.
+fn unscaled_decimal(field: &FieldMeta, text: &str) -> Result<i128> {
+    let scale = text.split_once('.').map_or(0, |(_, frac)| frac.len());
+    if scale != field.scale {
+        return Err(YxdbError::ConversionError(format!(
+            "E2 decimal in field '{}' has scale {scale}, expected {}",
+            field.name, field.scale
+        )));
+    }
+    text.replace('.', "").parse::<i128>().map_err(|e| {
+        YxdbError::ConversionError(format!("invalid E2 decimal in field '{}': {e}", field.name))
+    })
+}
+
 /// Convert a column of FieldValues to a Polars Series.
-fn field_values_to_series(
-    name: &str,
-    field_type: FieldType,
-    values: Vec<FieldValue>,
-) -> Result<Series> {
-    match field_type {
+fn field_values_to_series(field: &FieldMeta, values: Vec<FieldValue>) -> Result<Series> {
+    let name = field.name.as_str();
+    match field.field_type {
         FieldType::Bool => {
             let ca: BooleanChunked = values
                 .into_iter()
@@ -676,7 +693,7 @@ fn field_values_to_series(
                 .collect_ca(PlSmallStr::from(name));
             Ok(ca.into_series())
         }
-        FieldType::Int32 => {
+        FieldType::Int32 | FieldType::Date => {
             let ca: Int32Chunked = values
                 .into_iter()
                 .map(|v| match v {
@@ -684,9 +701,13 @@ fn field_values_to_series(
                     _ => None,
                 })
                 .collect_ca(PlSmallStr::from(name));
-            Ok(ca.into_series())
+            Ok(if field.field_type == FieldType::Date {
+                ca.into_date().into_series()
+            } else {
+                ca.into_series()
+            })
         }
-        FieldType::Int64 => {
+        FieldType::Int64 | FieldType::DateTime | FieldType::Time => {
             let ca: Int64Chunked = values
                 .into_iter()
                 .map(|v| match v {
@@ -694,7 +715,11 @@ fn field_values_to_series(
                     _ => None,
                 })
                 .collect_ca(PlSmallStr::from(name));
-            Ok(ca.into_series())
+            Ok(match field.field_type {
+                FieldType::DateTime => ca.into_datetime(TimeUnit::Microseconds, None).into_series(),
+                FieldType::Time => ca.into_time().into_series(),
+                _ => ca.into_series(),
+            })
         }
         FieldType::Float => {
             let ca: Float32Chunked = values
@@ -726,35 +751,29 @@ fn field_values_to_series(
                 .collect_ca(PlSmallStr::from(name));
             Ok(ca.into_series())
         }
-        FieldType::Date => {
-            let ca: StringChunked = values
-                .into_iter()
-                .map(|v| match v {
-                    FieldValue::Date(s) => s,
-                    _ => None,
+        // Choose one dtype from the header, even for empty or all-null
+        // batches. Oversized or unspecified precision stays exact text.
+        FieldType::FixedDecimal if (1..=38).contains(&field.size) && field.scale <= field.size => {
+            let mut unscaled = Vec::with_capacity(values.len());
+            for value in values {
+                let FieldValue::Decimal(value) = value else {
+                    return Err(YxdbError::ConversionError(format!(
+                        "expected E2 decimal in field '{name}'"
+                    )));
+                };
+                unscaled.push(
+                    value
+                        .as_deref()
+                        .map(|text| unscaled_decimal(field, text))
+                        .transpose()?,
+                );
+            }
+            let ca: Int128Chunked = unscaled.into_iter().collect_ca(PlSmallStr::from(name));
+            ca.into_decimal(field.size, field.scale)
+                .map(|ca| ca.into_series())
+                .map_err(|e| {
+                    YxdbError::ConversionError(format!("invalid E2 decimal in field '{name}': {e}"))
                 })
-                .collect_ca(PlSmallStr::from(name));
-            Ok(ca.into_series())
-        }
-        FieldType::DateTime => {
-            let ca: StringChunked = values
-                .into_iter()
-                .map(|v| match v {
-                    FieldValue::DateTime(s) => s,
-                    _ => None,
-                })
-                .collect_ca(PlSmallStr::from(name));
-            Ok(ca.into_series())
-        }
-        FieldType::Time => {
-            let ca: StringChunked = values
-                .into_iter()
-                .map(|v| match v {
-                    FieldValue::Time(s) => s,
-                    _ => None,
-                })
-                .collect_ca(PlSmallStr::from(name));
-            Ok(ca.into_series())
         }
         FieldType::FixedDecimal => {
             let ca: StringChunked = values
@@ -1195,14 +1214,59 @@ mod tests {
             vec![105_025]
         );
         assert_eq!(
-            df.column("d")
-                .unwrap()
-                .str()
-                .unwrap()
-                .no_null_iter()
-                .collect::<Vec<_>>(),
-            vec!["2016-09-05"]
+            df.column("d").unwrap().date().unwrap().physical().get(0),
+            Some(42_618 - 25_569)
         );
+    }
+
+    #[test]
+    fn native_temporal_and_decimal_columns_keep_their_schema() {
+        let xml = r#"<RecordInfo><Field name="t" type="DateTime"/><Field name="n" type="FixedDecimal" size="18" scale="2"/><Field name="w" type="FixedDecimal" size="255"/></RecordInfo>"#;
+        let file = write_e2_file(
+            xml,
+            &[vec![
+                vec![0x08 + 1, 55, 4, 1, 0x82, 0x24, 4, 1, 0x80, 0x24],
+                vec![0x4e, 0, 0],
+            ]],
+        );
+        let reader = E2Reader::open(file.path()).unwrap();
+        let empty = reader.empty_dataframe(None).unwrap();
+        let df = reader.into_dataframe().unwrap();
+        assert_eq!(empty.schema(), df.schema());
+        assert_eq!(
+            df.column("t")
+                .unwrap()
+                .datetime()
+                .unwrap()
+                .physical()
+                .get(0),
+            Some(-25_569i64 * 86_400_000_000 + 550_000)
+        );
+        assert_eq!(
+            df.column("n").unwrap().decimal().unwrap().physical().get(0),
+            Some(-24)
+        );
+        assert_eq!(df.column("w").unwrap().str().unwrap().get(0), Some("-24"));
+        assert!(df.get_columns().iter().all(|c| c.null_count() == 1));
+    }
+
+    #[test]
+    fn rejects_out_of_day_time_and_inexact_decimal() {
+        for (ft, bytes) in [
+            ("DateTime", vec![0x0b, 0xff, 0xff, 0xff]),
+            ("FixedDecimal", vec![4, 1, 1, 0x24]),
+            ("FixedDecimal", vec![4, 2, 2, 0x99, 0x90]),
+        ] {
+            let xml = format!(
+                r#"<RecordInfo><Field name="x" type="{ft}" size="2" scale="2"/></RecordInfo>"#
+            );
+            let file = write_e2_file(&xml, &[vec![bytes]]);
+            let err = E2Reader::open(file.path())
+                .unwrap()
+                .into_dataframe()
+                .unwrap_err();
+            assert!(err.to_string().contains("field 'x'"));
+        }
     }
 
     #[test]
