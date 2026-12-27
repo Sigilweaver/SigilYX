@@ -458,15 +458,21 @@ impl YxdbStreamWriter {
     }
 
     /// Context manager exit - automatically calls finish() if not already done.
-    #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
+    /// An exception already leaving the block takes priority over one from finish().
+    #[pyo3(signature = (exc_type=None, _exc_val=None, _exc_tb=None))]
     fn __exit__(
         &mut self,
-        _exc_type: Option<&Bound<'_, pyo3::types::PyType>>,
+        exc_type: Option<&Bound<'_, pyo3::types::PyType>>,
         _exc_val: Option<&Bound<'_, pyo3::PyAny>>,
         _exc_tb: Option<&Bound<'_, pyo3::PyAny>>,
     ) -> PyResult<bool> {
         if self.writer.is_some() {
-            self.finish()?;
+            if let Err(e) = self.finish() {
+                if exc_type.is_none() {
+                    return Err(e);
+                }
+                eprintln!("warning: the YXDB file was not completed: {e}");
+            }
         }
         Ok(false) // don't suppress exceptions
     }

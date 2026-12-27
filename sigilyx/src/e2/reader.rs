@@ -643,16 +643,18 @@ enum Block {
 }
 
 /// The BCD decoder supplies signed decimal digits with the wire scale.
-/// Never round a differing scale or convert through floating point.
+/// A smaller wire scale is padded with zeros, which is exact. A larger one is
+/// an error, because fitting it could drop digits.
 fn unscaled_decimal(field: &FieldMeta, text: &str) -> Result<i128> {
     let scale = text.split_once('.').map_or(0, |(_, frac)| frac.len());
-    if scale != field.scale {
+    let Some(padding) = field.scale.checked_sub(scale) else {
         return Err(YxdbError::ConversionError(format!(
-            "E2 decimal in field '{}' has scale {scale}, expected {}",
+            "E2 decimal in field '{}' has scale {scale}, more than the declared {}",
             field.name, field.scale
         )));
-    }
-    text.replace('.', "").parse::<i128>().map_err(|e| {
+    };
+    let digits = text.replace('.', "") + &"0".repeat(padding);
+    digits.parse::<i128>().map_err(|e| {
         YxdbError::ConversionError(format!("invalid E2 decimal in field '{}': {e}", field.name))
     })
 }
@@ -1254,7 +1256,8 @@ mod tests {
     fn rejects_out_of_day_time_and_inexact_decimal() {
         for (ft, bytes) in [
             ("DateTime", vec![0x0b, 0xff, 0xff, 0xff]),
-            ("FixedDecimal", vec![4, 1, 1, 0x24]),
+            ("Date", vec![0x0a + 3, 0x82, 0x24, 0x2d]),
+            ("FixedDecimal", vec![4, 2, 3, 0x12, 0x30]),
             ("FixedDecimal", vec![4, 2, 2, 0x99, 0x90]),
         ] {
             let xml = format!(

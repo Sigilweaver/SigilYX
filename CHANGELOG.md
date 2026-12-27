@@ -44,7 +44,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - E2 DataFrames now use native dates, timestamps, opt-in times and representable
   decimals instead of strings. Decimal widths above 38 stay text. Lazy scans
   use the reader's schema, including E1 decimal precision. Fixes #89.
-
+- E2 DateTime and Time keep their centiseconds, which were dropped before. In
+  Rust, `e2::record::decode_field` returns them as `HH:MM:SS.cc`.
+- E2 reads now fail on a date after 9999-12-31, a time of day of 24 hours or
+  more, and a decimal with more digits or decimal places than its field
+  declares. These used to come back as text.
+- Writing a decimal that is too wide for its column now raises an error. It
+  used to be cut to fit, so `-0.99` in a `Decimal(2, 2)` column was stored as
+  `-0.9`. After any failed batch, a streaming writer refuses to finish and
+  the partial file is removed.
 - Files whose metadata has a non-numeric, negative or empty `size`/`scale`,
   a bad XML escape, a malformed attribute list, a `<Field>` without `name` or
   `type`, or invalid UTF-16 used to load with zeroed or empty fields (or
@@ -57,8 +65,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   between SigilYX and a direct Polars dependency, use Polars 0.55 in both.
 - `YxdbError` gains the `InvalidAttribute` variant, so exhaustive matches on
   it need a new arm.
+- `e2::record::DecodeError` gains the `InvalidTemporalValue` variant, so
+  exhaustive matches on it need a new arm.
 - `e1::header::decode_utf16_le` is deprecated in favor of the new fallible
   `e1::header::try_decode_utf16_le`; it keeps its lossy signature.
+
+### Added
+
+- Rust `E2Reader::empty_dataframe` and `YxdbReader::empty_dataframe` return the
+  schema of a file as a zero-row DataFrame.
 
 ### Changed
 

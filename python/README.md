@@ -157,7 +157,8 @@ reviewing the output for sensitive information.
 ## Field Types
 
 E2 scans, batches and eager reads share the same schema. E2 timestamps retain
-centiseconds. Time fields still require explicit opt-in. E2 FixedDecimal
+centiseconds. Files with E2 Time fields are readable only through the eager
+functions with `allow_unverified_e2_types=True`. E2 FixedDecimal
 fields use exact decimals for precision 1 through 38 and a scale no greater
 than the precision. Other widths remain text to avoid losing digits.
 
