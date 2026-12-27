@@ -2,49 +2,6 @@
 
 from __future__ import annotations
 
-import polars as pl
-
-
-# -- YXDB field type → Polars dtype mapping --
-
-# Maps the canonical YXDB XML type name (from FieldType::Display) to the
-# corresponding Polars data type.
-_YXDB_TYPE_MAP: dict[str, pl.DataType] = {
-    "Bool": pl.Boolean,
-    "Byte": pl.Int16,
-    "Int16": pl.Int16,
-    "Int32": pl.Int32,
-    "Int64": pl.Int64,
-    "Float": pl.Float32,
-    "Double": pl.Float64,
-    "FixedDecimal": pl.Decimal,   # precision/scale filled per-column
-    "String": pl.String,
-    "WString": pl.String,
-    "V_String": pl.String,
-    "V_WString": pl.String,
-    "Date": pl.Date,
-    "Time": pl.Time,
-    "DateTime": pl.Datetime("us"),
-    "Blob": pl.Binary,
-    "SpatialObj": pl.Binary,
-}
-
-
-def _yxdb_schema_to_polars(schema_info: list[dict]) -> dict[str, pl.DataType]:
-    """Convert YXDB field metadata (from Rust) to a Polars SchemaDict."""
-    result: dict[str, pl.DataType] = {}
-    for field in schema_info:
-        name = field["name"]
-        ft = field["type"]
-        if ft == "FixedDecimal":
-            result[name] = pl.Decimal(
-                precision=field.get("size", 18),
-                scale=field.get("scale", 0),
-            )
-        else:
-            result[name] = _YXDB_TYPE_MAP.get(ft, pl.String)
-    return result
-
 
 class FieldInfo:
     """Metadata for a single field (column) in a YXDB file.

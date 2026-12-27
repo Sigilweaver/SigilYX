@@ -41,6 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behavior changes
 
+- E2 DataFrames now use native dates, timestamps, opt-in times and representable
+  decimals instead of strings. Decimal widths above 38 stay text. Lazy scans
+  use the reader's schema, including E1 decimal precision. Fixes #89.
+
 - Files whose metadata has a non-numeric, negative or empty `size`/`scale`,
   a bad XML escape, a malformed attribute list, a `<Field>` without `name` or
   `type`, or invalid UTF-16 used to load with zeroed or empty fields (or

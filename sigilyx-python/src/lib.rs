@@ -297,6 +297,16 @@ fn read_yxdb_schema(py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
     Ok(list.into())
 }
 
+/// Use the reader's zero-row schema for lazy scans, including format-specific decimal widths.
+#[pyfunction]
+fn _scan_schema_frame(path: &str) -> PyResult<PyDataFrame> {
+    let frame = match detect_format(path).map_err(to_py_err)? {
+        YxdbFormat::E1 => YxdbReader::open(path).and_then(|r| r.empty_dataframe(None)),
+        YxdbFormat::E2 => E2Reader::open(path).and_then(|r| r.empty_dataframe(None)),
+    };
+    frame.map(PyDataFrame).map_err(to_py_err)
+}
+
 /// Return the number of records in a YXDB file without reading all data.
 #[pyfunction]
 fn read_yxdb_record_count(path: &str) -> PyResult<u64> {
@@ -779,6 +789,7 @@ fn sigilyx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(shp_to_wkb_py, m)?)?;
     m.add_function(wrap_pyfunction!(wkb_to_shp_py, m)?)?;
     m.add_function(wrap_pyfunction!(read_yxdb_schema, m)?)?;
+    m.add_function(wrap_pyfunction!(_scan_schema_frame, m)?)?;
     m.add_function(wrap_pyfunction!(read_yxdb_record_count, m)?)?;
     m.add_function(wrap_pyfunction!(read_yxdb_spatial_info, m)?)?;
     m.add_function(wrap_pyfunction!(read_yxdb_batches, m)?)?;

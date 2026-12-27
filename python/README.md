@@ -154,15 +154,12 @@ input path, file name, row values, raw bytes, schema names, and full parser
 errors. Use `--include-schema` or `--include-error-details` only after
 reviewing the output for sensitive information.
 
-## Known issues
-
-The table below describes E1. For E2, the reader returns strings for
-`Date`, `DateTime`, `Time` and `FixedDecimal`. A lazy scan expects the
-native types and can raise a schema error on collection. Use `read_yxdb()`
-for eager reads. The E2 `Time` decoder still requires explicit opt-in.
-See [#89](https://github.com/Sigilweaver/SigilYX/issues/89).
-
 ## Field Types
+
+E2 scans, batches and eager reads share the same schema. E2 timestamps retain
+centiseconds. Time fields still require explicit opt-in. E2 FixedDecimal
+fields use exact decimals for precision 1 through 38 and a scale no greater
+than the precision. Other widths remain text to avoid losing digits.
 
 | YXDB Type | Polars / Arrow Type | Notes |
 |-----------|---------------------|-------|

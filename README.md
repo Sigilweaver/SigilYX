@@ -107,13 +107,6 @@ pytest tests/ -v
 
 </details>
 
-## Known issues
-
-On E2 files, `scan_yxdb(...).collect()` can raise a Polars schema error
-for Date, DateTime, Time or FixedDecimal fields. The scan expects native
-types while the E2 reader returns strings. Use `read_yxdb(...)` to read
-these files eagerly. See [#89](https://github.com/Sigilweaver/SigilYX/issues/89).
-
 ## License
 
 [Apache License 2.0](LICENSE).

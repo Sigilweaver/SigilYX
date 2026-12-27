@@ -10,13 +10,14 @@ import polars as pl
 from sigilyx.sigilyx import (
     read_yxdb_df as _read_yxdb_df,
     read_yxdb_df_columns as _read_yxdb_df_columns,
+    _scan_schema_frame,
     read_yxdb_schema as _read_yxdb_schema,
     read_yxdb_record_count as _read_yxdb_record_count,
     _YxdbRowReader as _YxdbRowReaderRust,
     _YxdbBatchReader as _YxdbBatchReaderRust,
 )
 
-from sigilyx._types import FieldInfo, _yxdb_schema_to_polars
+from sigilyx._types import FieldInfo
 
 if TYPE_CHECKING:
     import pyarrow
@@ -307,8 +308,7 @@ def scan_yxdb(path: Union[str, Path]) -> pl.LazyFrame:
     path_str = str(path)
 
     # Build the Polars schema from the YXDB header (fast, no data read).
-    schema_info = _read_yxdb_schema(path_str)
-    polars_schema = _yxdb_schema_to_polars(schema_info)
+    polars_schema = _scan_schema_frame(path_str).schema
 
     def _source(
         with_columns: list[str] | None,
