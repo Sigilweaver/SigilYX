@@ -5,11 +5,6 @@
 Only the latest minor release of SigilYX (the `sigilyx` crate and the
 `sigilyx` PyPI package) is supported with security fixes.
 
-| Version | Supported |
-| ------- | --------- |
-| 0.3.x   | Yes       |
-| < 0.3   | No        |
-
 ## Reporting a vulnerability
 
 Please report security vulnerabilities privately via

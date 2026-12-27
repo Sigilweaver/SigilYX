@@ -124,6 +124,10 @@ pub struct YxdbWriter<W: Write + Seek> {
     output_path: Option<PathBuf>,
     /// Set to true by finish() so Drop knows not to clean up.
     finished: bool,
+    /// Set while a batch is being written and left set if it fails. Some of
+    /// its rows may already be buffered or on disk, so the file cannot be
+    /// completed.
+    failed: bool,
 }
 
 impl YxdbWriter<BufWriter<File>> {
@@ -188,6 +192,7 @@ impl YxdbWriter<BufWriter<File>> {
             ser_utf16_buf: Vec::with_capacity(if has_var { 256 } else { 0 }),
             output_path: Some(output_path),
             finished: false,
+            failed: false,
         })
     }
 }
@@ -196,7 +201,10 @@ impl<W: Write + Seek> YxdbWriter<W> {
     /// Write a batch of records to the YXDB file.
     ///
     /// The batch DataFrame must have the same schema as the template.
+    /// If a value cannot be written, the writer refuses further batches and
+    /// [`Self::finish`] returns an error.
     pub fn write_batch(&mut self, batch: &DataFrame) -> Result<()> {
+        self.check_not_failed()?;
         let num_rows = batch.height();
         if num_rows == 0 {
             return Ok(());
@@ -214,6 +222,7 @@ impl<W: Write + Seek> YxdbWriter<W> {
         // Build column references
         let columns: Vec<&Column> = batch.columns().iter().collect();
 
+        self.failed = true;
         for row in 0..num_rows {
             // At every RECORDS_PER_BLOCK boundary, force-flush and record position
             let global_row = self.record_count as usize + row;
@@ -259,7 +268,17 @@ impl<W: Write + Seek> YxdbWriter<W> {
             }
         }
 
+        self.failed = false;
         self.record_count += num_rows as u64;
+        Ok(())
+    }
+
+    fn check_not_failed(&self) -> Result<()> {
+        if self.failed {
+            return Err(YxdbError::ConversionError(
+                "an earlier batch failed part-way, so this file cannot be completed".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -295,6 +314,8 @@ impl<W: Write + Seek> YxdbWriter<W> {
     /// file with an incorrect record count in the header.
     #[must_use = "call .finish() to write a valid YXDB - dropping the writer without finishing produces a corrupt file"]
     pub fn finish(mut self) -> Result<()> {
+        // Returning before `finished` is set lets Drop remove the partial file.
+        self.check_not_failed()?;
         self.finished = true;
 
         // Flush any remaining data
@@ -1071,13 +1092,15 @@ fn serialize_field_into(
         FieldType::FixedDecimal => {
             // Support both Decimal (i128) and Float64 input columns
             match col.dtype() {
-                DataType::Decimal(_, _) => {
+                DataType::Decimal(_, source_scale) => {
                     let decimal_ca = col
                         .decimal()
                         .map_err(|e| YxdbError::ConversionError(e.to_string()))?;
                     match decimal_ca.phys.get(row) {
                         Some(val) => {
+                            let val = rescale_decimal(field, val, *source_scale)?;
                             let s = format_decimal_i128(val, field.scale);
+                            check_decimal_width(field, &s)?;
                             write_fixed_ascii(&mut fixed[off..off + field.size], &s);
                             fixed[off + field.size] = 0;
                         }
@@ -1096,6 +1119,7 @@ fn serialize_field_into(
                     match series.get(row) {
                         Some(v) => {
                             let s = format!("{:.*}", field.scale, v);
+                            check_decimal_width(field, &s)?;
                             write_fixed_ascii(&mut fixed[off..off + field.size], &s);
                             fixed[off + field.size] = 0;
                         }
@@ -1331,6 +1355,46 @@ fn format_decimal_i128(value: i128, scale: usize) -> String {
     } else {
         format!("{}.{:0>width$}", int_part, frac_part, width = scale)
     }
+}
+
+/// Convert an unscaled decimal from the column's scale to the field's scale.
+/// The two differ when a type override sets `scale`. Dropping a non-zero digit
+/// is an error.
+fn rescale_decimal(field: &FieldMeta, value: i128, source_scale: usize) -> Result<i128> {
+    if source_scale == field.scale {
+        return Ok(value);
+    }
+    let factor = 10i128.checked_pow(source_scale.abs_diff(field.scale) as u32);
+    let rescaled = if field.scale > 38 {
+        None
+    } else if field.scale > source_scale {
+        factor.and_then(|f| value.checked_mul(f))
+    } else {
+        factor.filter(|f| value % f == 0).map(|f| value / f)
+    };
+    rescaled.ok_or_else(|| {
+        YxdbError::ConversionError(format!(
+            "decimal {} in column '{}' cannot be written exactly with scale {}",
+            format_decimal_i128(value, source_scale),
+            field.name,
+            field.scale
+        ))
+    })
+}
+
+/// Refuse a decimal that does not fit its column. Cutting it would store a
+/// different number.
+fn check_decimal_width(field: &FieldMeta, s: &str) -> Result<()> {
+    if s.len() > field.size {
+        return Err(YxdbError::ConversionError(format!(
+            "decimal {s} in column '{}' needs {} characters but the field holds {}; \
+             use a higher precision or a larger `size`",
+            field.name,
+            s.len(),
+            field.size
+        )));
+    }
+    Ok(())
 }
 
 /// Write a fixed-length ASCII string into the buffer, null-padding.

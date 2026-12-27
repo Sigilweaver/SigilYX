@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-26
+
 ### Fixed
 
 - E2 compact integers now decode using width tags (`0x06` = 0, `0x07` = 1-byte
@@ -37,8 +39,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `e1::header::decode_utf16_le` keeps its signature but is deprecated because
   it is lossy.
 
+- Overriding the `scale` of a Decimal column with `write_yxdb_with_overrides`,
+  or with an explicit schema in Rust, now converts the values. They used to be stored with the decimal point in the
+  wrong place, so `12.34` written at scale 3 became `1.234`. A scale too small
+  to hold a value exactly raises an error.
+
 ### Behavior changes
 
+- E2 DataFrames now use native dates, timestamps, opt-in times and representable
+  decimals instead of strings. Decimal widths above 38 stay text. Lazy scans
+  use the reader's schema, including E1 decimal precision. Fixes #89.
+- E2 DateTime and Time keep their centiseconds, which were dropped before. In
+  Rust, `e2::record::decode_field` returns them as `HH:MM:SS.cc`.
+- E2 reads now fail on a date after 9999-12-31, a time of day of 24 hours or
+  more, and a decimal with more digits or decimal places than its field
+  declares. These used to come back as text.
+- Writing a decimal that is too wide for its column now raises an error. It
+  used to be cut to fit, so `-0.99` in a `Decimal(2, 2)` column was stored as
+  `-0.9`. After any failed batch, a streaming writer refuses to finish and
+  the partial file is removed.
 - Files whose metadata has a non-numeric, negative or empty `size`/`scale`,
   a bad XML escape, a malformed attribute list, a `<Field>` without `name` or
   `type`, or invalid UTF-16 used to load with zeroed or empty fields (or
@@ -47,10 +66,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### API breaks
 
+- The Rust API now uses Polars 0.55 instead of 0.53. If you pass DataFrames
+  between SigilYX and a direct Polars dependency, use Polars 0.55 in both.
 - `YxdbError` gains the `InvalidAttribute` variant, so exhaustive matches on
   it need a new arm.
+- `e2::record::DecodeError` gains the `InvalidTemporalValue` variant, so
+  exhaustive matches on it need a new arm.
 - `e1::header::decode_utf16_le` is deprecated in favor of the new fallible
   `e1::header::try_decode_utf16_le`; it keeps its lossy signature.
+
+### Added
+
+- Rust `E2Reader::empty_dataframe` and `YxdbReader::empty_dataframe` return the
+  schema of a file as a zero-row DataFrame.
 
 ### Changed
 
@@ -67,15 +95,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.55, which changed `ChunkedArray` iteration (`&ChunkedArray::into_iter()`
   and `into_no_null_iter()` were removed in favor of `.iter()`/
   `.no_null_iter()`); internal call sites in `spatial.rs`, `e1/reader.rs`,
-  `e1/writer.rs`, and `e2/reader.rs` were updated accordingly. No public API
-  changes. RUSTSEC-2026-0194/-0195 (quick-xml, pulled in transitively via
+  `e1/writer.rs`, and `e2/reader.rs` were updated accordingly.
+  RUSTSEC-2026-0194/-0195 (quick-xml, pulled in transitively via
   `polars-io`'s optional `object_store` dependency) remain blocked upstream;
   see #26.
 - Updated `rustls` to 0.23.46 and `rustls-webpki` to 0.103.16 in the
   lockfile, clearing the rustls advisories and RUSTSEC-2026-0382. No code or
   API changes.
-- Updated `quick-xml` to 0.42, which moved to a `&str`-based API; the E1 and
-  E2 metadata XML parsers were adjusted accordingly. No public API changes.
+- Updated `quick-xml` to 0.43 and adapted the E1 and E2 metadata parsers
+  to the `&str` API introduced in 0.42.
 - `CITATION.cff` identifies the Zenodo concept DOI (10.5281/zenodo.20470608),
   which resolves to the latest archived version, instead of the DOI of the
   0.3.0 version record.

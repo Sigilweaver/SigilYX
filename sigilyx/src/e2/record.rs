@@ -100,16 +100,26 @@ pub fn decode_field(
         }
     }
 
-    decode_field_at(data, pos, field_type).map(|(val, consumed)| (val, (pos - offset) + consumed))
+    decode_field_at(data, pos, field_type, TemporalOutput::Text)
+        .map(|(val, consumed)| (val, (pos - offset) + consumed))
+}
+
+/// Keep the public field API textual. DataFrame construction uses the
+/// physical Polars units directly, without a date/time string round trip.
+#[derive(Clone, Copy)]
+pub(super) enum TemporalOutput {
+    Text,
+    Physical,
 }
 
 /// Decode a single field from E2 record data starting at `offset`.
 ///
 /// Returns `Ok((value, bytes_consumed))`.
-pub(crate) fn decode_field_at(
+pub(super) fn decode_field_at(
     data: &[u8],
     offset: usize,
     field_type: FieldType,
+    temporal: TemporalOutput,
 ) -> Result<(FieldValue, usize), DecodeError> {
     if offset >= data.len() {
         return Err(DecodeError::UnexpectedEof);
@@ -133,9 +143,9 @@ pub(crate) fn decode_field_at(
             };
             decode_string(data, pos, null_byte)
         }
-        FieldType::Date => decode_date(data, pos),
-        FieldType::DateTime => decode_datetime(data, pos),
-        FieldType::Time => decode_time(data, pos),
+        FieldType::Date | FieldType::DateTime | FieldType::Time => {
+            decode_temporal(data, pos, field_type, temporal)
+        }
 
         // FixedDecimal is packed BCD with an embedded sign and scale.
         FieldType::FixedDecimal => decode_fixed_decimal(data, pos),
@@ -168,6 +178,7 @@ pub enum DecodeError {
     InvalidDateFlag(u8),
     UnsupportedType(FieldType),
     InvalidPrefix(u8, FieldType),
+    InvalidTemporalValue(FieldType, &'static str),
 }
 
 impl std::fmt::Display for DecodeError {
@@ -179,6 +190,9 @@ impl std::fmt::Display for DecodeError {
             }
             DecodeError::UnsupportedType(t) => {
                 write!(f, "E2 decoding not implemented for type {t}")
+            }
+            DecodeError::InvalidTemporalValue(t, reason) => {
+                write!(f, "invalid E2 {t}: {reason}")
             }
             DecodeError::InvalidPrefix(p, t) => {
                 write!(f, "invalid E2 prefix 0x{p:02X} for type {t}")
@@ -636,153 +650,100 @@ fn decode_spatial(data: &[u8], pos: usize) -> Result<(FieldValue, usize), Decode
     Err(DecodeError::InvalidPrefix(prefix, FieldType::SpatialObj))
 }
 
-// -- Date --
+// The OLE epoch is 1899-12-30. Keep dates representable by Python's
+// datetime.date and check before narrowing the wire value to Unix days.
+const LAST_DAY_SERIAL: i64 = 2_958_465; // 9999-12-31
+const CENTISECONDS_PER_DAY: i64 = 8_640_000;
 
-fn decode_date(data: &[u8], pos: usize) -> Result<(FieldValue, usize), DecodeError> {
+fn decode_temporal(
+    data: &[u8],
+    pos: usize,
+    kind: FieldType,
+    output: TemporalOutput,
+) -> Result<(FieldValue, usize), DecodeError> {
+    let (base, max_width, null) = match kind {
+        FieldType::Date => (0x0A, 4, NULL_DATE),
+        FieldType::DateTime => (0x08, 6, NULL_DATETIME),
+        FieldType::Time => (0x0C, 4, NULL_TIME),
+        _ => unreachable!(),
+    };
     let prefix = data[pos];
-
-    // Type-specific null
-    if prefix == NULL_DATE {
-        return Ok((FieldValue::Date(None), pos + 1));
+    let is_null = prefix == null;
+    let width = if is_null {
+        0
+    } else {
+        prefix
+            .checked_sub(base)
+            .filter(|&n| n <= max_width)
+            .ok_or(DecodeError::InvalidPrefix(prefix, kind))? as usize
+    };
+    let end = pos + 1 + width;
+    let mut bytes = [0u8; 8];
+    bytes[..width].copy_from_slice(data.get(pos + 1..end).ok_or(DecodeError::UnexpectedEof)?);
+    let raw = i64::from_le_bytes(bytes);
+    let (serial, cs) = match kind {
+        FieldType::Date => (raw, 0),
+        FieldType::DateTime => (raw >> 24, raw & 0xff_ffff),
+        FieldType::Time => (0, raw),
+        _ => unreachable!(),
+    };
+    if serial > LAST_DAY_SERIAL {
+        return Err(DecodeError::InvalidTemporalValue(
+            kind,
+            "date after 9999-12-31",
+        ));
+    }
+    if cs >= CENTISECONDS_PER_DAY {
+        return Err(DecodeError::InvalidTemporalValue(
+            kind,
+            "time of day is 24 hours or more",
+        ));
     }
 
-    // Other below-base prefixes are malformed, not alternative nulls.
-    if prefix < 0x0A {
-        return Err(DecodeError::InvalidPrefix(prefix, FieldType::Date));
-    }
-
-    // Zero (base prefix)
-    if prefix == 0x0A {
-        // Day serial 0 = 1899-12-30
-        let s = day_serial_to_date_str(0);
-        return Ok((FieldValue::Date(Some(s)), pos + 1));
-    }
-
-    let n_bytes = (prefix - 0x0A) as usize;
-    if n_bytes > 4 {
-        return Err(DecodeError::InvalidPrefix(prefix, FieldType::Date));
-    }
-    let end = pos + 1 + n_bytes;
-    if end > data.len() {
-        return Err(DecodeError::UnexpectedEof);
-    }
-
-    let mut buf = [0u8; 4];
-    buf[..n_bytes].copy_from_slice(&data[pos + 1..pos + 1 + n_bytes]);
-    let day_serial = u32::from_le_bytes(buf) as i64;
-    let s = day_serial_to_date_str(day_serial);
-    Ok((FieldValue::Date(Some(s)), end))
+    // The checked bounds above keep even the largest timestamp within i64.
+    let days = serial - OLE_EPOCH_OFFSET;
+    let present = !is_null;
+    let value = match (kind, output) {
+        (FieldType::Date, TemporalOutput::Physical) => {
+            FieldValue::Int32(present.then_some(days as i32))
+        }
+        (FieldType::DateTime, TemporalOutput::Physical) => {
+            FieldValue::Int64(present.then_some((days * CENTISECONDS_PER_DAY + cs) * 10_000))
+        }
+        (FieldType::Time, TemporalOutput::Physical) => {
+            FieldValue::Int64(present.then_some(cs * 10_000_000))
+        }
+        (FieldType::Date, TemporalOutput::Text) => {
+            FieldValue::Date(present.then(|| day_serial_to_date_str(serial)))
+        }
+        (FieldType::DateTime, TemporalOutput::Text) => FieldValue::DateTime(present.then(|| {
+            format!(
+                "{} {}",
+                day_serial_to_date_str(serial),
+                centiseconds_to_time_str(cs)
+            )
+        })),
+        (FieldType::Time, TemporalOutput::Text) => {
+            FieldValue::Time(present.then(|| centiseconds_to_time_str(cs)))
+        }
+        _ => unreachable!(),
+    };
+    Ok((value, end))
 }
 
-// -- DateTime --
-
-fn decode_datetime(data: &[u8], pos: usize) -> Result<(FieldValue, usize), DecodeError> {
-    let prefix = data[pos];
-
-    // Type-specific null
-    if prefix == NULL_DATETIME {
-        return Ok((FieldValue::DateTime(None), pos + 1));
-    }
-
-    // Other below-base prefixes are malformed, not alternative nulls.
-    if prefix < 0x08 {
-        return Err(DecodeError::InvalidPrefix(prefix, FieldType::DateTime));
-    }
-
-    // Zero (base prefix)
-    if prefix == 0x08 {
-        let s = datetime_packed_to_str(0);
-        return Ok((FieldValue::DateTime(Some(s)), pos + 1));
-    }
-
-    let n_bytes = (prefix - 0x08) as usize;
-    if n_bytes > 6 {
-        return Err(DecodeError::InvalidPrefix(prefix, FieldType::DateTime));
-    }
-    let end = pos + 1 + n_bytes;
-    if end > data.len() {
-        return Err(DecodeError::UnexpectedEof);
-    }
-
-    // Read the documented 1..=6 bytes into a u64.
-    let mut buf = [0u8; 8];
-    buf[..n_bytes].copy_from_slice(&data[pos + 1..pos + 1 + n_bytes]);
-    let raw = u64::from_le_bytes(buf);
-    let s = datetime_packed_to_str(raw);
-    Ok((FieldValue::DateTime(Some(s)), end))
-}
-
-// -- Time --
-
-fn decode_time(data: &[u8], pos: usize) -> Result<(FieldValue, usize), DecodeError> {
-    let prefix = data[pos];
-
-    // Type-specific null
-    if prefix == NULL_TIME {
-        return Ok((FieldValue::Time(None), pos + 1));
-    }
-
-    // Other below-base prefixes are malformed, not alternative nulls.
-    if prefix < 0x0C {
-        return Err(DecodeError::InvalidPrefix(prefix, FieldType::Time));
-    }
-
-    // Zero (base prefix)
-    if prefix == 0x0C {
-        return Ok((FieldValue::Time(Some("00:00:00".to_string())), pos + 1));
-    }
-
-    let n_bytes = (prefix - 0x0C) as usize;
-    if n_bytes > 4 {
-        return Err(DecodeError::InvalidPrefix(prefix, FieldType::Time));
-    }
-    let end = pos + 1 + n_bytes;
-    if end > data.len() {
-        return Err(DecodeError::UnexpectedEof);
-    }
-
-    let mut buf = [0u8; 4];
-    buf[..n_bytes].copy_from_slice(&data[pos + 1..pos + 1 + n_bytes]);
-    let centiseconds = u32::from_le_bytes(buf) as u64;
-    let s = centiseconds_to_time_str(centiseconds);
-    Ok((FieldValue::Time(Some(s)), end))
-}
-
-// -- Date/Time Helpers --
-
-/// Convert an OLE day serial number to "YYYY-MM-DD" string.
 fn day_serial_to_date_str(day_serial: i64) -> String {
-    // OLE epoch is 1899-12-30. Convert to Unix days:
-    // Unix day 0 = 1970-01-01, OLE day 0 = 1899-12-30
-    // OLE day_serial N → Unix day = N - OLE_EPOCH_OFFSET
-    let unix_days = day_serial - OLE_EPOCH_OFFSET;
-    let (y, m, d) = days_to_civil(unix_days as i32);
-    format!("{:04}-{:02}-{:02}", y, m, d)
+    let (y, m, d) = days_to_civil((day_serial - OLE_EPOCH_OFFSET) as i32);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// Convert a packed u48 (day_serial << 24 | centiseconds) to "YYYY-MM-DD HH:MM:SS".
-fn datetime_packed_to_str(raw: u64) -> String {
-    let centiseconds = raw & 0xFFFFFF;
-    let day_serial = ((raw >> 24) & 0xFFFFFF) as i64;
-
-    let unix_days = day_serial - OLE_EPOCH_OFFSET;
-    let (y, m, d) = days_to_civil(unix_days as i32);
-
-    let total_seconds = centiseconds / 100;
-    let h = total_seconds / 3600;
-    let min = (total_seconds % 3600) / 60;
-    let s = total_seconds % 60;
-
-    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, h, min, s)
-}
-
-/// Convert centiseconds since midnight to "HH:MM:SS".
-fn centiseconds_to_time_str(cs: u64) -> String {
-    let total_seconds = cs / 100;
-    let h = total_seconds / 3600;
-    let min = (total_seconds % 3600) / 60;
-    let s = total_seconds % 60;
-    format!("{:02}:{:02}:{:02}", h, min, s)
+fn centiseconds_to_time_str(cs: i64) -> String {
+    let secs = cs / 100;
+    let time = format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
+    if cs % 100 == 0 {
+        time
+    } else {
+        format!("{time}.{:02}", cs % 100)
+    }
 }
 
 /// Convert Unix days to (year,month,day) using Hinnant's algorithm.
@@ -983,15 +944,15 @@ mod tests {
             Err(DecodeError::InvalidPrefix(0x05, FieldType::Double))
         ));
         assert!(matches!(
-            decode_date(&[0x09], 0),
+            decode_field(&[0x09], 0, FieldType::Date, false, false, 0),
             Err(DecodeError::InvalidPrefix(0x09, FieldType::Date))
         ));
         assert!(matches!(
-            decode_datetime(&[0x07], 0),
+            decode_field(&[0x07], 0, FieldType::DateTime, false, false, 0),
             Err(DecodeError::InvalidPrefix(0x07, FieldType::DateTime))
         ));
         assert!(matches!(
-            decode_time(&[0x0B], 0),
+            decode_field(&[0x0B], 0, FieldType::Time, false, false, 0),
             Err(DecodeError::InvalidPrefix(0x0B, FieldType::Time))
         ));
     }
@@ -1015,15 +976,15 @@ mod tests {
             Err(DecodeError::InvalidPrefix(0x0D, FieldType::Double))
         ));
         assert!(matches!(
-            decode_date(&[0x0F], 0),
+            decode_field(&[0x0F], 0, FieldType::Date, false, false, 0),
             Err(DecodeError::InvalidPrefix(0x0F, FieldType::Date))
         ));
         assert!(matches!(
-            decode_datetime(&[0x0F], 0),
+            decode_field(&[0x0F], 0, FieldType::DateTime, false, false, 0),
             Err(DecodeError::InvalidPrefix(0x0F, FieldType::DateTime))
         ));
         assert!(matches!(
-            decode_time(&[0x11], 0),
+            decode_field(&[0x11], 0, FieldType::Time, false, false, 0),
             Err(DecodeError::InvalidPrefix(0x11, FieldType::Time))
         ));
     }
@@ -1108,7 +1069,7 @@ mod tests {
         // 2016-09-05 = day serial 42618 = 0xA67A
         // prefix 0x0D = 3 bytes, LE bytes: 7A A6 00
         let data = [0x0D, 0x7A, 0xA6, 0x00];
-        let (val, end) = decode_date(&data, 0).unwrap();
+        let (val, end) = decode_field(&data, 0, FieldType::Date, false, false, 0).unwrap();
         assert_eq!(val, FieldValue::Date(Some("2016-09-05".to_string())));
         assert_eq!(end, 4);
     }
@@ -1120,7 +1081,7 @@ mod tests {
         // packed = 0x00AF70782184
         // LE bytes = 84 21 78 70 AF 00
         let data = [0x0E, 0x84, 0x21, 0x78, 0x70, 0xAF, 0x00];
-        let (val, end) = decode_datetime(&data, 0).unwrap();
+        let (val, end) = decode_field(&data, 0, FieldType::DateTime, false, false, 0).unwrap();
         assert_eq!(
             val,
             FieldValue::DateTime(Some("2022-12-17 21:52:09".to_string()))

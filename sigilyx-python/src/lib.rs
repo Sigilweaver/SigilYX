@@ -297,6 +297,16 @@ fn read_yxdb_schema(py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
     Ok(list.into())
 }
 
+/// Use the reader's zero-row schema for lazy scans, including format-specific decimal widths.
+#[pyfunction]
+fn _scan_schema_frame(path: &str) -> PyResult<PyDataFrame> {
+    let frame = match detect_format(path).map_err(to_py_err)? {
+        YxdbFormat::E1 => YxdbReader::open(path).and_then(|r| r.empty_dataframe(None)),
+        YxdbFormat::E2 => E2Reader::open(path).and_then(|r| r.empty_dataframe(None)),
+    };
+    frame.map(PyDataFrame).map_err(to_py_err)
+}
+
 /// Return the number of records in a YXDB file without reading all data.
 #[pyfunction]
 fn read_yxdb_record_count(path: &str) -> PyResult<u64> {
@@ -448,15 +458,21 @@ impl YxdbStreamWriter {
     }
 
     /// Context manager exit - automatically calls finish() if not already done.
-    #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
+    /// An exception already leaving the block takes priority over one from finish().
+    #[pyo3(signature = (exc_type=None, _exc_val=None, _exc_tb=None))]
     fn __exit__(
         &mut self,
-        _exc_type: Option<&Bound<'_, pyo3::types::PyType>>,
+        exc_type: Option<&Bound<'_, pyo3::types::PyType>>,
         _exc_val: Option<&Bound<'_, pyo3::PyAny>>,
         _exc_tb: Option<&Bound<'_, pyo3::PyAny>>,
     ) -> PyResult<bool> {
         if self.writer.is_some() {
-            self.finish()?;
+            if let Err(e) = self.finish() {
+                if exc_type.is_none() {
+                    return Err(e);
+                }
+                eprintln!("warning: the YXDB file was not completed: {e}");
+            }
         }
         Ok(false) // don't suppress exceptions
     }
@@ -779,6 +795,7 @@ fn sigilyx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(shp_to_wkb_py, m)?)?;
     m.add_function(wrap_pyfunction!(wkb_to_shp_py, m)?)?;
     m.add_function(wrap_pyfunction!(read_yxdb_schema, m)?)?;
+    m.add_function(wrap_pyfunction!(_scan_schema_frame, m)?)?;
     m.add_function(wrap_pyfunction!(read_yxdb_record_count, m)?)?;
     m.add_function(wrap_pyfunction!(read_yxdb_spatial_info, m)?)?;
     m.add_function(wrap_pyfunction!(read_yxdb_batches, m)?)?;

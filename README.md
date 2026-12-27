@@ -21,7 +21,7 @@ If SigilYX is useful to you, starring the repo helps other people find it.
 | Package | Install | Docs |
 |---------|---------|------|
 | **Python** (`sigilyx`) | `pip install sigilyx` | [PyPI](https://pypi.org/project/sigilyx/) - [API docs](https://sigilweaver.app/sigilyx/) |
-| **Rust** (`sigilyx`) | `sigilyx = "0.3"` in `Cargo.toml` | [crates.io](https://crates.io/crates/sigilyx) - [docs.rs](https://docs.rs/sigilyx) |
+| **Rust** (`sigilyx`) | `sigilyx = "0.5"` in `Cargo.toml` | [crates.io](https://crates.io/crates/sigilyx) - [docs.rs](https://docs.rs/sigilyx) |
 
 ## What's in the box
 
@@ -56,7 +56,7 @@ df.yxdb.write("output.yxdb")
 ```rust
 use sigilyx::{read_yxdb, write_yxdb, SpatialMode};
 
-let df = read_yxdb("data.yxdb", SpatialMode::Wkb)?;
+let df = read_yxdb("data.yxdb", SpatialMode::Wkb, false)?;
 write_yxdb("output.yxdb", &df, &[])?;
 ```
 

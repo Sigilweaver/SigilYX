@@ -193,7 +193,8 @@ def write_yxdb_with_overrides(
             ``"V_WString"``, ``"Bool"``, ``"Byte"``, ``"Int16"``, ``"Int32"``,
             ``"Int64"``, ``"Float"``, ``"Double"``, ``"FixedDecimal"``,
             ``"Date"``, ``"Time"``, ``"DateTime"``, ``"Blob"``, ``"SpatialObj"``)
-          - ``size`` (optional): field size (max chars for strings, precision for FixedDecimal)
+          - ``size`` (optional): field size (max chars for strings; for FixedDecimal the
+            total width including sign and decimal point)
           - ``scale`` (optional): scale (only for FixedDecimal)
     spatial_columns : list[str] or None
         Names of Binary columns containing WKB geometry data.

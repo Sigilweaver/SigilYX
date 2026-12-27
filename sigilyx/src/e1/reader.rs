@@ -189,6 +189,41 @@ impl YxdbReader {
         Ok(true)
     }
 
+    /// Return the projected schema without reading any records.
+    pub fn empty_dataframe(&self, columns: Option<&[&str]>) -> Result<DataFrame> {
+        let fields = &self.fields;
+        let projected_fields: Vec<&FieldMeta> = match columns {
+            Some(names) => {
+                let field_map: std::collections::HashMap<&str, &FieldMeta> =
+                    fields.iter().map(|f| (f.name.as_str(), f)).collect();
+                let unknown: Vec<&str> = names
+                    .iter()
+                    .copied()
+                    .filter(|n| !field_map.contains_key(n))
+                    .collect();
+                if !unknown.is_empty() {
+                    return Err(YxdbError::InvalidFile(format!(
+                        "requested columns not found in file: {:?}",
+                        unknown
+                    )));
+                }
+                names
+                    .iter()
+                    .filter_map(|n| field_map.get(n).copied())
+                    .collect()
+            }
+            None => fields.iter().collect(),
+        };
+        let empty_cols: Vec<Column> = projected_fields
+            .iter()
+            .map(|f| {
+                let series = empty_series_for_field(f);
+                Column::from(series)
+            })
+            .collect();
+        DataFrame::new(0, empty_cols).map_err(|e| YxdbError::ConversionError(e.to_string()))
+    }
+
     /// Consume the reader and produce a Polars [`DataFrame`].
     ///
     /// Pipelined approach for maximum throughput:
@@ -213,42 +248,10 @@ impl YxdbReader {
     /// If `columns` is `None`, all columns are returned.
     pub fn into_dataframe_projected(mut self, columns: Option<&[&str]>) -> Result<DataFrame> {
         let num_records = self.header.num_records as usize;
-        let fields = std::mem::take(&mut self.fields);
-
-        // Fast path: 0-row DataFrame - return empty columns with correct schema
         if num_records == 0 {
-            let projected_fields: Vec<&FieldMeta> = match columns {
-                Some(names) => {
-                    let field_map: std::collections::HashMap<&str, &FieldMeta> =
-                        fields.iter().map(|f| (f.name.as_str(), f)).collect();
-                    let unknown: Vec<&str> = names
-                        .iter()
-                        .copied()
-                        .filter(|n| !field_map.contains_key(n))
-                        .collect();
-                    if !unknown.is_empty() {
-                        return Err(YxdbError::InvalidFile(format!(
-                            "requested columns not found in file: {:?}",
-                            unknown
-                        )));
-                    }
-                    names
-                        .iter()
-                        .filter_map(|n| field_map.get(n).copied())
-                        .collect()
-                }
-                None => fields.iter().collect(),
-            };
-            let empty_cols: Vec<Column> = projected_fields
-                .iter()
-                .map(|f| {
-                    let series = empty_series_for_field(f);
-                    Column::from(series)
-                })
-                .collect();
-            return DataFrame::new(0, empty_cols)
-                .map_err(|e| YxdbError::ConversionError(e.to_string()));
+            return self.empty_dataframe(columns);
         }
+        let fields = std::mem::take(&mut self.fields);
 
         let fixed_size = self.fixed_size;
         let has_var = self.has_var;
